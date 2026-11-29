@@ -15,7 +15,105 @@ from .creative_artifacts import (
     CREATIVE_ARTIFACT_TOOL,
     resolve_creative_artifact_path,
 )
-from .library import read_library_image, read_library_text
+from .library import normalized_work_body, read_library_image, read_library_text
+
+
+def recent_share_works(state, origin, cid, now):
+    """Select a few finished, locally authored text works for optional sharing.
+
+    Args:
+        state: Current target's catalogue and dispatch records.
+        origin: Exact target origin used to validate owned files.
+        cid: Current conversation identifier for legacy dispatch matching.
+        now: Current Unix timestamp.
+
+    Returns:
+        Candidate IDs mapped to titles and verified work bodies.
+    """
+    marks = state.get("library_archived", {})
+    removed = state.get("library_removed", {})
+    sent = {
+        row.get("work_id")
+        for row in state.get("outbox", [])
+        if row.get("status") in {"pending", "sending", "sent", "uncertain"}
+    }
+    works = state.get("work_library", [])
+    suppressed = {"sent", "sending", "uncertain"}
+    shared_hashes = {
+        row["content_hash"]
+        for row in works
+        if row.get("content_hash")
+        and (row.get("shared") in suppressed or row.get("id") in sent)
+    }
+    dispatches = [
+        row.get("text") or ""
+        for row in state.get("visible_dispatches", [])
+        if row.get("cid") == cid
+    ]
+    candidates = {}
+    folder = None
+    for row in sorted(works, key=lambda row: row.get("modified_at") or 0, reverse=True):
+        if (
+            row.get("producer") not in {"autonomous_save_work", CREATIVE_ARTIFACT_TOOL}
+            or row.get("status") != "finished"
+            or row.get("kind") != "text"
+            or not now - 7 * 86400 <= (row.get("modified_at") or 0) <= now
+        ):
+            continue
+        identifier, title, digest = (
+            row.get("id"),
+            row.get("title"),
+            row.get("content_hash"),
+        )
+        if (
+            not identifier
+            or not title
+            or identifier in removed
+            or identifier in sent
+            or row.get("shared") in suppressed
+            or "id:" + identifier in marks
+            or (digest and "hash:" + digest in marks)
+            or digest in shared_hashes
+        ):
+            continue
+        try:
+            path = Path(row.get("path") or "")
+            if row["producer"] == CREATIVE_ARTIFACT_TOOL:
+                if path.suffix.lower() != ".md":
+                    continue
+                resolve_creative_artifact_path(path, origin)
+            else:
+                if folder is None:
+                    scope = hashlib.sha256(origin.encode()).hexdigest()[:16]
+                    folder = (
+                        Path(
+                            StarTools.get_data_dir(
+                                "astrbot_plugin_autonomous_companion"
+                            )
+                        ).resolve()
+                        / "works"
+                        / scope
+                    )
+                if (
+                    path.parent not in {folder, folder / "drafts"}
+                    or path.resolve() != path
+                    or not path.is_file()
+                    or path.stat().st_nlink > 1
+                ):
+                    continue
+            body = normalized_work_body(
+                read_library_text(state, identifier, origin=origin), title
+            )
+        except (ValueError, OSError, KeyError, RuntimeError):
+            continue
+        if not body or any(body == item["body"] for item in candidates.values()):
+            continue
+        if any(body in text or f"《{title}》" in text for text in dispatches):
+            continue
+        candidates[identifier] = {"title": title, "body": body}
+        if len(candidates) == 3:
+            break
+    return candidates
 
 
 class DispatchOutcome:

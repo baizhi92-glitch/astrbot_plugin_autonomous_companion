@@ -1,382 +1,202 @@
 /* ==========================================================================
-   03 / 作品库 · 全画幅艺术展厅 + 精装书架 + 侧滑成果箱抽屉
+   V7.2 《画墙》· 彻底重做为「美术馆策展墙」
+   非对称聚光主展位（首件大画幅占 2 列）+ 极简悬浮检索条 + 展签铭牌
    ========================================================================== */
 
-#works .works-bar {
+#works .museum-rail {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 18px 20px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  box-shadow: var(--shadow-sm);
-}
-
-#works .works-bar-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 12px;
-  flex-wrap: wrap;
+  padding: 16px 18px;
+  border-radius: var(--radius);
+  border: 1px solid var(--room-line);
+  background: var(--room-card);
+  backdrop-filter: blur(14px);
 }
-
-#works .works-search-wrap {
+#works .museum-rail-top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+#works .museum-search-pill {
   flex: 1 1 280px;
-  min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
-}
-#works #work-search {
-  width: 100%;
+  padding: 0 14px;
+  height: 38px;
   border-radius: var(--radius-pill);
-  padding-inline: 16px;
-  background: var(--surface-tint);
-}
-#works #work-search:focus { background: #ffffff; }
-
-#works .works-filter-strips {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 16px;
-  flex-wrap: wrap;
-  padding-top: 12px;
-  border-top: 1px solid var(--hairline);
-}
-
-#works .works-sync-line {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  font-size: 12px;
+  border: 1px solid var(--room-line-strong);
+  background: var(--room-elevated);
   color: var(--text-muted);
 }
+#works .museum-search-pill:focus-within { border-color: var(--rose-glow); }
+#works .museum-search-pill input { border: 0; background: transparent; padding: 0; font-size: 13px; color: var(--text); box-shadow: none; }
+#works .museum-search-pill input:focus { box-shadow: none; }
+#works .museum-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#works .museum-actions button { border-radius: var(--radius-pill); }
 
-#works .outbox-badge {
-  display: inline-grid;
-  place-items: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: #ffffff;
-  color: var(--rose-deep);
-  font: 700 10.5px/1 var(--mono);
-}
+#works .museum-rail-filters { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+#works .museum-kind-pills, #works .museum-scope-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+#works .museum-kind-pills .chip em { font-style: normal; font-family: var(--mono); font-size: 10.5px; opacity: 0.78; margin-left: 3px; }
+#works .museum-tools { border: 0; border-top: 1px dashed var(--room-line-strong); border-radius: 0; background: transparent; }
+#works .museum-tools > summary { padding: 10px 4px 2px; font-size: 12px; color: var(--text-secondary); }
+#works .museum-tools > summary:hover { background: transparent; color: var(--text); }
+#works .outbox-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--radius-pill); background: rgba(255, 253, 249, 0.22); font-family: var(--mono); font-size: 11px; }
 
-/* 折叠整理抽屉 */
-#works .works-management {
-  border-radius: var(--radius);
-  box-shadow: none;
-  background: var(--surface-tint);
-}
-#works .works-management > summary { padding: 11px 16px; font-size: 13px; }
+#works .works-stage-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
+#works .works-stage-head h3 { font-family: var(--serif); font-size: 19px; color: var(--text); }
+#works .works-count { font-family: var(--mono); font-size: 11.5px; color: var(--text-muted); }
 
-/* 展厅画布（全宽陈列，成果箱采用侧滑抽屉或吸顶浮卡） */
-#works .works-stage-head {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 14px;
-}
-#works .works-stage-head h3 {
-  font-family: var(--serif);
-  font-size: 22px;
-  color: var(--obsidian);
-}
-#works .works-count {
-  font: 600 11.5px/1 var(--mono);
-  color: var(--text-muted);
-}
-
-/* 全画幅画廊网格（图片+书架+正文混排也精致成卡） */
-#works #work-list {
+/* 非对称美术馆策展网格：第 1 幅主推画作自动跨 2 列成为画墙视觉中心 */
+#work-list.museum-wall {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
-  gap: 18px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 28px 24px;
   align-items: start;
 }
 
-#works details.works-entry {
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  box-shadow: var(--shadow-sm);
-  overflow: hidden;
-  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+#works .works-entry,
+#works .works-series {
+  position: relative;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
-#works details.works-entry:hover {
-  transform: translateY(-2px);
-  border-color: var(--rose-border);
-  box-shadow: var(--shadow-md);
-}
-#works details.works-entry[open] {
+#works .works-entry.is-lead { grid-column: span 2; }
+#works .works-entry:hover, #works .works-series:hover { transform: translateY(-4px); }
+#works .works-entry[open], #works .works-series[open] {
   grid-column: 1 / -1;
   transform: none;
-  border-color: var(--rose);
-}
-
-#works details.works-entry > summary {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 0;
-  padding: 0;
-}
-
-/* 顶部画框/封面区 */
-#works .works-cover {
-  position: relative;
-  width: 100%;
-  height: 184px;
-  background:
-    radial-gradient(240px 140px at 85% 15%, rgba(184, 106, 98, 0.18), transparent 70%),
-    linear-gradient(145deg, #f6ece3 0%, #ede0d4 100%);
-  display: grid;
-  place-items: center;
+  background: var(--room-card-solid);
+  border: 1px solid var(--rose-line);
+  border-radius: var(--radius);
   overflow: hidden;
-  border-bottom: 1px solid var(--hairline);
 }
-#works details.works-entry[open] .works-cover { height: 110px; }
 
+#works .works-entry > summary,
+#works .works-series > summary { display: flex; flex-direction: column; align-items: stretch; gap: 12px; padding: 0; }
+#works .works-entry[open] > summary,
+#works .works-series[open] > summary { gap: 0; }
+
+/* 美术馆宽白卡纸装裱框（无和纸胶带，改为真实博物馆级双层卡纸内衬 + 挂墙深阴影） */
+#works .museum-mat {
+  height: 248px;
+  padding: 18px;
+  background: var(--paper);
+  border: 1px solid rgba(36, 33, 41, 0.16);
+  box-shadow: 0 22px 48px -18px rgba(0, 0, 0, 0.68), 0 0 0 1px rgba(255, 253, 249, 0.08);
+  position: relative;
+}
+#works .works-entry.is-lead .museum-mat { height: 320px; padding: 22px; }
 #works .works-thumb-frame {
   position: relative;
   width: 100%;
   height: 100%;
-  display: grid;
-  place-items: center;
-  color: var(--rose-deep);
+  border: 1px solid rgba(36, 33, 41, 0.18);
+  background: #1d1a22;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  cursor: zoom-in;
 }
-#works .works-thumb-frame img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-  transition: transform 0.35s ease;
-}
-#works details.works-entry:hover .works-thumb-frame img { transform: scale(1.04); }
-
+#works .works-thumb-frame img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.38s ease; }
+#works .works-entry:hover .works-thumb-frame img { transform: scale(1.03); }
 #works .works-thumb-zoom {
   position: absolute;
   right: 10px;
   bottom: 10px;
-  padding: 4px 10px;
-  border-radius: var(--radius-pill);
-  background: rgba(24, 22, 29, 0.78);
-  color: #fffaf4;
-  font-size: 11px;
-  backdrop-filter: blur(6px);
+  padding: 3px 9px;
+  background: rgba(16, 14, 20, 0.84);
+  color: #fffdf9;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
 }
 
-/* 精装书封面风格（系列合集 & 正文） */
+/* 手稿折页本 & 精装书函 */
+#works .museum-chapbook,
+#works .museum-slipcase {
+  height: 248px;
+  padding: 0;
+  background: transparent;
+  box-shadow: 0 20px 44px -18px rgba(0, 0, 0, 0.64);
+}
 #works .works-book-cover {
-  width: 100%;
+  position: relative;
   height: 100%;
-  padding: 20px 22px;
+  padding: 24px 22px 20px 30px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  background:
-    linear-gradient(90deg, rgba(24, 22, 29, 0.14) 0, rgba(24, 22, 29, 0.14) 10px, transparent 10px),
-    linear-gradient(145deg, #25212d 0%, #1a1721 100%);
-  color: var(--obsidian-text);
-}
-#works .works-book-cover.is-single {
-  background:
-    linear-gradient(90deg, var(--rose) 0, var(--rose) 7px, transparent 7px),
-    linear-gradient(145deg, #fffdf9 0%, #f5ebe1 100%);
-  color: var(--obsidian);
-}
-#works .book-kicker {
-  font: 600 10px/1 var(--mono);
-  letter-spacing: 0.16em;
-  text-transform: uppercase;
-  color: var(--rose-light);
-}
-#works .works-book-cover.is-single .book-kicker { color: var(--rose-deep); }
-#works .book-title {
-  font-family: var(--serif);
-  font-size: 20px;
-  line-height: 1.35;
-  font-weight: 600;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  background: linear-gradient(155deg, #2b2633 0%, #1d1923 100%);
+  color: #f6efe7;
+  border: 1px solid rgba(231, 196, 139, 0.28);
+  border-radius: 3px;
   overflow: hidden;
 }
-#works .book-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11px;
-  opacity: 0.75;
+#works .works-book-cover::before { content: ""; position: absolute; top: 0; left: 0; bottom: 0; width: 10px; background: var(--rose); }
+#works .works-book-cover.is-single {
+  background: var(--paper);
+  color: var(--paper-ink);
+  border: 1px solid var(--paper-line);
 }
+#works .works-book-cover.is-single::before { width: 5px; background: var(--gold); }
+#works .book-kicker { font-family: var(--mono); font-size: 10px; letter-spacing: 0.14em; color: #e4b59c; }
+#works .works-book-cover.is-single .book-kicker { color: #9e534c; }
+#works .book-title { font-family: var(--serif); font-size: 19px; font-weight: 700; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+#works .book-foot { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; opacity: 0.78; padding-top: 10px; border-top: 1px dashed currentColor; }
 
-/* 卡片底部信息条 */
-#works .works-card-meta {
-  padding: 14px 16px 15px;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-#works .works-entry-index,
-#works .works-entry-info {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-#works .works-entry .work-title {
-  font-family: var(--serif);
-  font-size: 15.5px;
-  line-height: 1.38;
-  color: var(--obsidian);
-}
-#works .works-source { font-size: 11.5px; color: var(--text-muted); }
-
-/* 展开后的详览区 */
-#works .works-entry-body {
-  display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(260px, 0.85fr);
-  gap: 20px;
-  padding: 20px;
-  border-top: 1px solid var(--hairline);
-  background: #fffcf7;
-}
-#works .works-series-items {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 14px;
-  padding: 18px;
-  background: var(--bg);
-}
-#works .works-series-items details.works-entry .works-cover { height: 116px; }
-
-#works .works-provenance {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--hairline);
-}
-#works .works-provenance ul {
-  list-style: none;
-  margin: 8px 0 0;
-  padding: 0;
+/* 挂在画框下方的极简展签铭牌（直接浮在画室墙面上，彻底去掉厚重的卡片底框） */
+#works .museum-plaque {
+  padding: 2px 4px 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
-#works .works-provenance li {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-#works .works-path {
-  flex: 1 1 100%;
-  font-family: var(--mono);
-  font-size: 11px;
-  color: var(--text-muted);
-  word-break: break-all;
-}
+#works .works-entry[open] .museum-plaque,
+#works .works-series[open] .museum-plaque { padding: 14px 20px; border-bottom: 1px solid var(--room-line); }
+#works .plaque-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+#works .museum-plaque .work-title { font-family: var(--serif); font-size: 15.5px; font-weight: 700; color: var(--text); line-height: 1.35; }
+#works .museum-plaque .work-meta { font-family: var(--mono); font-size: 11px; color: var(--text-muted); flex-shrink: 0; }
+#works .works-entry-index { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+#works .museum-plaque .works-source { font-size: 11.5px; color: var(--text-muted); }
 
-#works .works-pagination {
-  justify-content: center;
-  margin-top: 22px;
-}
+#works .works-entry-body { padding: 18px 22px 22px; background: var(--room-card-solid); color: var(--text); display: flex; flex-direction: column; gap: 14px; }
+#works .works-entry-body .work-detail { padding: 0; border: 0; background: transparent; }
+#works .works-entry-body .preview { display: block; max-width: 100%; max-height: 460px; border: 10px solid var(--paper); box-shadow: var(--shadow-paper); cursor: zoom-in; }
+#works .works-compile-check { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--room-line-strong); border-radius: var(--radius-xs); font-size: 12px; }
+#works .works-provenance { padding-top: 10px; border-top: 1px dashed var(--room-line-strong); }
+#works .works-provenance ul { list-style: none; padding: 0; margin-top: 6px; display: flex; flex-direction: column; gap: 5px; }
+#works .works-provenance li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary); }
+#works .works-path { font-family: var(--mono); font-size: 11px; color: var(--text-muted); word-break: break-all; }
 
-#works .works-empty {
-  grid-column: 1 / -1;
-  padding: 40px 24px;
-  text-align: center;
-  border-radius: var(--radius-lg);
-  border: 1px dashed var(--border-strong);
-  background: rgba(255, 253, 249, 0.65);
-}
+#works .works-series-items { padding: 20px; border-top: 1px solid var(--room-line); background: var(--room-elevated); display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 22px; }
+#works .works-empty { grid-column: 1 / -1; padding: 48px 24px; text-align: center; border: 1px dashed var(--room-line-strong); border-radius: var(--radius); display: flex; flex-direction: column; gap: 8px; }
+#works .works-empty strong { font-family: var(--serif); font-size: 18px; color: var(--text); }
+#works .works-pagination { justify-content: center; margin-top: 22px; }
+#works .media-preview-shell { padding: 12px 14px; border: 1px solid var(--room-line-strong); border-radius: var(--radius-sm); }
+#works .media-player { width: 100%; max-height: 360px; }
 
-/* ==========================================================================
-   右侧滑出式成果箱抽屉（不挤占主画廊宽度，随时唤出确认发送）
-   ========================================================================== */
-#works .works-outbox-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 90;
-  background: rgba(20, 17, 25, 0.45);
-  backdrop-filter: blur(4px);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.2s ease;
-}
-#works .works-outbox-backdrop.is-open {
-  opacity: 1;
-  pointer-events: auto;
-}
+#works .works-outbox-backdrop { position: fixed; inset: 0; z-index: 90; background: rgba(8, 7, 12, 0.56); backdrop-filter: blur(4px); display: none; }
+#works .works-outbox-backdrop.is-open { display: block; }
+#works .works-outbox { position: fixed; top: 0; right: 0; bottom: 0; width: min(410px, 100vw); z-index: 95; border-left: 2px solid var(--rose); background: var(--room-card-solid); box-shadow: var(--shadow-float); padding: 22px; display: flex; flex-direction: column; gap: 14px; overflow: auto; visibility: hidden; pointer-events: none; transform: translateX(calc(100% + 40px)); transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.24s ease; }
+#works .works-outbox.is-drawer-open { visibility: visible; pointer-events: auto; transform: translateX(0); }
+#works .works-outbox .list { gap: 10px; }
+#works .works-post { padding: 13px 15px; border: 1px solid var(--room-line); border-left: 3px solid var(--gold-glow); border-radius: var(--radius-sm); background: var(--room-elevated); display: flex; flex-direction: column; gap: 8px; }
+#works .works-post h4 { font-family: var(--serif); font-size: 15px; color: var(--text); }
+#works .works-post.is-flash { border-color: var(--rose-glow); box-shadow: 0 0 0 3px var(--rose-tint); }
+#works .editorial-kicker { display: block; font-family: var(--mono); font-size: 10px; letter-spacing: 0.14em; color: var(--rose-glow); }
 
-#works .works-outbox {
-  position: fixed;
-  top: 14px;
-  right: 14px;
-  bottom: 14px;
-  width: min(420px, calc(100vw - 28px));
-  z-index: 95;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--rose-border);
-  background: var(--surface);
-  box-shadow: var(--shadow-dark);
-  padding: 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  overflow: auto;
-  visibility: hidden;
-  pointer-events: none;
-  transform: translateX(calc(100% + 40px));
-  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), visibility 0.24s ease;
-}
-#works .works-outbox.is-drawer-open {
-  visibility: visible;
-  pointer-events: auto;
-  transform: translateX(0);
-}
+.outbox-dock { position: fixed; right: 22px; bottom: 80px; z-index: 60; height: 36px; padding: 0 15px; border-radius: var(--radius-pill); border: 1px solid var(--gold-line); background: var(--room-card-solid); color: var(--text); font-size: 12px; font-weight: 600; box-shadow: var(--shadow-float); display: inline-flex; align-items: center; gap: 8px; }
+.outbox-dock:hover:not(:disabled) { background: var(--rose); border-color: var(--rose); color: #fffdf9; }
+.pulse-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--gold-glow); display: inline-block; }
 
-#works .works-post {
-  padding: 14px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: #fffcf7;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin-bottom: 10px;
+@media (max-width: 960px) {
+  #work-list.museum-wall { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #works .works-entry.is-lead { grid-column: span 2; }
 }
-#works .works-post h4 { font-family: var(--serif); font-size: 14.5px; color: var(--obsidian); }
-
-/* 底部常驻迷你成果箱悬浮提示条（有待分享项目时显示） */
-#works .outbox-dock {
-  position: fixed;
-  right: 26px;
-  bottom: 24px;
-  z-index: 70;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 18px;
-  border-radius: var(--radius-pill);
-  background: var(--obsidian);
-  color: var(--obsidian-text);
-  border: 1px solid rgba(224, 156, 147, 0.4);
-  box-shadow: var(--shadow-dark);
-  cursor: pointer;
-}
-#works .outbox-dock:hover { background: var(--rose-deep); border-color: var(--rose-light); }
-
-@media (max-width: 820px) {
-  #works #work-list { grid-template-columns: minmax(0, 1fr); }
-  #works .works-entry-body { grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 640px) {
+  #work-list.museum-wall { grid-template-columns: minmax(0, 1fr); }
+  #works .works-entry.is-lead { grid-column: span 1; }
+  #works .works-entry.is-lead .museum-mat { height: 248px; }
 }

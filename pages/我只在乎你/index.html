@@ -2,8 +2,8 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>我只在乎你 · 自主陪伴画册工作台</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>我只在乎你 · 黄昏画室</title>
   <link rel="stylesheet" href="./style.css" />
   <link rel="stylesheet" href="./studio.css" />
   <link rel="stylesheet" href="./works-ui.css" />
@@ -16,150 +16,188 @@
   <script src="./app.js" defer></script>
 </head>
 <body>
-  <div class="ribbon-top" aria-hidden="true"></div>
-  <div class="app">
-    <header class="masthead">
-      <div class="masthead-bar">
-        <div class="brand">
-          <div class="brand-seal" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 20.2C7.4 16.9 4.5 13.7 4.5 9.8a4.3 4.3 0 0 1 7.5-2.8 4.3 4.3 0 0 1 7.5 2.8c0 3.9-2.9 7.1-7.5 10.4Z"/>
-              <circle cx="12" cy="11.2" r="1.4" fill="currentColor" stroke="none"/>
-            </svg>
-          </div>
-          <div class="brand-copy">
-            <h1>我只在乎你</h1>
-            <span>ATELIER SANCTUARY</span>
-          </div>
-        </div>
-
-        <nav class="tabs" role="tablist" aria-label="主导航">
-          <button class="tab active" role="tab" aria-selected="true" data-tab="overview" type="button">
-            <span class="tab-num">01</span><span>总览</span>
-          </button>
-          <button class="tab" role="tab" aria-selected="false" data-tab="plans" type="button">
-            <span class="tab-num">02</span><span>计划簿</span>
-          </button>
-          <button class="tab" role="tab" aria-selected="false" data-tab="works" type="button">
-            <span class="tab-num">03</span><span>画廊</span>
-          </button>
-          <button class="tab" role="tab" aria-selected="false" data-tab="activity" type="button">
-            <span class="tab-num">04</span><span>手记</span>
-          </button>
-          <button class="tab" role="tab" aria-selected="false" data-tab="settings" type="button">
-            <span class="tab-num">05</span><span>设定</span>
-          </button>
-        </nav>
-
-        <div class="masthead-right">
-          <span class="crumb-section" id="crumb-section">总览</span>
-          <label class="global-switcher" id="global-switcher-wrap" hidden title="全局切换当前陪伴对象，所有视图同步">
-            <span class="switcher-avatar" id="switcher-avatar">伴</span>
-            <select id="global-target" aria-label="全局陪伴对象"></select>
-          </label>
-          <span class="update-time" id="updated-at"></span>
-          <span class="status-pill" id="plugin-status"><span class="dot" aria-hidden="true"></span><span id="plugin-status-text">加载中…</span></span>
-          <button id="refresh" class="icon-btn" type="button" title="刷新状态" aria-label="刷新状态">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>
-            </svg>
-          </button>
-        </div>
-      </div>
-    </header>
-
-    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
-
-    <main>
-      <section class="view" id="overview">
-        <div id="hero-stage"></div>
-        <div class="stats" id="metrics"></div>
-
-        <div class="overview-magazine">
-          <div class="overview-col">
-            <section class="panel" id="sessions-panel">
-              <div class="panel-head">
-                <div><h2>陪伴对象</h2><p class="hint">点击任意名片即可切为当前焦点，或直接请她此刻判断。</p></div>
-                <button id="manage-targets" class="btn-small" type="button">管理对象</button>
-              </div>
-              <div class="persona-deck" id="sessions"></div>
-            </section>
-
-            <details class="panel" id="diag-panel">
-              <summary><span>运行自检</span><span class="hint">平台、会话、人格与模型配置</span></summary>
-              <div class="panel-body stack">
-                <div class="actions"><button id="run-diag" class="btn-small btn-primary" type="button">运行自检</button></div>
-                <div id="diag-out" class="stack"><p class="hint">点「运行自检」检查配置与会话是否完备。</p></div>
-              </div>
-            </details>
-          </div>
-
-          <div class="overview-col">
-            <div id="morning-card-slot"></div>
-            <section class="panel">
-              <div class="panel-head">
-                <div><h2>今日节拍与免打扰</h2><p class="hint">实时额度池、分段策略与临时静音开关。</p></div>
-                <select id="overview-target" class="target-sync-hidden" aria-label="额度对象"></select>
-              </div>
-              <div class="panel-body stack" id="usage"></div>
-            </section>
-          </div>
-        </div>
-      </section>
-
-      <section class="view" id="plans" hidden>
-        <div class="editorial-head">
-          <div>
-            <span class="editorial-kicker">02 / COMPANION PLANNER</span>
-            <h2>行为与计划簿</h2>
-            <p class="lead">心率节奏、下一次想请她做的事、持续项目桌面、你的 24 小时作息声波与关于你的便签墙。</p>
-          </div>
-          <select id="plans-target" class="target-sync-hidden" aria-label="计划对象"></select>
-        </div>
-        <div id="plans-content" class="stack"></div>
-      </section>
-
-      <section class="view" id="works" hidden>
-        <div class="editorial-head">
-          <div>
-            <span class="editorial-kicker">03 / GALLERY & BOOKSHELF</span>
-            <h2>画廊与书房</h2>
-            <p class="lead">全画幅美术馆画框与精装书架；图片点击直进影院灯箱，长文直进宣纸沉浸阅读。</p>
-          </div>
-          <select id="works-target" class="target-sync-hidden" aria-label="作品对象"></select>
-        </div>
-        <div id="work-filters"></div>
-        <div id="works-content"></div>
-      </section>
-
-      <section class="view" id="activity" hidden>
-        <div class="editorial-head">
-          <div>
-            <span class="editorial-kicker">04 / FIELD JOURNAL</span>
-            <h2>行动手记</h2>
-            <p class="lead">回看最近一轮的完整决策依据，以及每一笔开口、创作与保持沉默的时间轨迹。</p>
-          </div>
-          <select id="activity-target" class="target-sync-hidden" aria-label="记录对象"></select>
-        </div>
-        <div id="activity-content" class="stack"></div>
-      </section>
-
-      <section class="view" id="settings" hidden>
-        <div class="editorial-head">
-          <div>
-            <span class="editorial-kicker">05 / PREFERENCES</span>
-            <h2>偏好设定</h2>
-            <p class="lead">通过顶部实时搜索或左侧目录快速定位任意开关与参数，保存后自动生效无需重启。</p>
-          </div>
-        </div>
-        <form id="config-form" class="settings-shell"><div id="config-fields"></div></form>
-      </section>
-    </main>
-
-    <footer>
-      <span>我只在乎你 · 自主陪伴画册工作台</span>
-      <span id="ui-version"></span>
-    </footer>
+  <!-- 全屏黄昏百叶窗斜影与屋檐光场（纯 CSS 氛围，零外部图、零原作文字） -->
+  <div class="room-atmosphere" aria-hidden="true">
+    <div class="atmo-blinds"></div>
+    <div class="atmo-glow"></div>
+    <div class="atmo-grain"></div>
   </div>
+
+  <!-- 极简浮动页眉：只在乎此时此地，不堆后台按钮 -->
+  <header class="float-bar">
+    <div class="float-brand">
+      <span class="brass-seal" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span class="brand-word">我只在乎你</span>
+      <span class="brand-sep" aria-hidden="true">/</span>
+      <span id="ambient-clock" class="ambient-clock">--:--</span>
+    </div>
+
+    <div class="float-controls">
+      <div id="global-switcher-wrap" class="global-switcher" hidden title="切换房间里的对象">
+        <span id="switcher-avatar" class="switcher-avatar" aria-hidden="true">她</span>
+        <select id="global-target" aria-label="切换陪伴对象"></select>
+      </div>
+      <span id="plugin-status" class="status-pill" aria-live="polite"><span class="status-dot"></span><span id="plugin-status-text">连线中…</span></span>
+      <button id="meter-drawer-btn" class="tool-chip" type="button" title="打开今日额度、免打扰与自检抽屉">
+        <svg class="icon" viewBox="0 0 18 18"><path d="M3 13.5h12M5 10.5V7.5M9 10.5V4.5M13 10.5V8.5"/></svg>
+        <span>刻度与静音</span>
+      </button>
+      <button id="mood-toggle" class="tool-icon" type="button" title="切换白昼画室 / 黄昏画室" aria-label="切换画室光线">
+        <svg class="icon" viewBox="0 0 18 18"><circle cx="9" cy="9" r="3.2"/><path d="M9 2v1.6M9 14.4V16M2 9h1.6M14.4 9H16M4.1 4.1l1.1 1.1M12.8 12.8l1.1 1.1M13.9 4.1l-1.1 1.1M5.2 12.8l-1.1 1.1"/></svg>
+      </button>
+      <button id="refresh" class="tool-icon" type="button" title="同步此刻状态" aria-label="刷新状态">
+        <svg class="icon" viewBox="0 0 18 18"><path d="M14.5 9A5.5 5.5 0 1 1 13 5.2"/><path d="M13.5 2.8v2.8h-2.8"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="room-stage">
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden>
+      <span id="notice-text"></span>
+      <button id="notice-close" class="btn-ghost btn-small" type="button">知道了</button>
+    </div>
+
+    <!-- 01 此刻（沉浸式窗边陪伴空间，彻底废除后台仪表盘） -->
+    <section id="overview" class="view" role="tabpanel" aria-labelledby="tab-overview">
+      <div id="hero-stage"></div>
+      <div id="desk-artifacts" class="desk-artifacts"></div>
+    </section>
+
+    <!-- 02 留笺与手账（计划、心率、项目、24h作息与可折叠便签墙） -->
+    <section id="plans" class="view" role="tabpanel" aria-labelledby="tab-plans" hidden>
+      <header class="scene-head">
+        <div>
+          <span class="scene-kicker">DESK NOTEBOOK · 留笺与节拍</span>
+          <h2>留给她的纸条与手账</h2>
+          <p>写下一件下一次想请她做的事，看看她记下的关于你的细节，或者调整安静相处的节奏。</p>
+        </div>
+        <select id="plans-target" hidden aria-label="计划页陪伴对象"></select>
+      </header>
+      <div id="plans-content" class="stack"></div>
+    </section>
+
+    <!-- 03 画墙（暗场画廊与装订手稿，直进灯箱与阅读器） -->
+    <section id="works" class="view" role="tabpanel" aria-labelledby="tab-works" hidden>
+      <header class="scene-head">
+        <div>
+          <span class="scene-kicker">QUIET EXHIBITION · 作品画墙</span>
+          <h2>窗边画墙与书架</h2>
+          <p>她安静完成的画作、手稿与声音片段都挂在这里；轻点画作进入暗房灯箱，轻点文字展开宣纸阅读。</p>
+        </div>
+        <select id="works-target" hidden aria-label="作品页陪伴对象"></select>
+      </header>
+      <div id="work-filters"></div>
+      <div id="works-content" class="stack"></div>
+    </section>
+
+    <!-- 04 日记（行动足迹与决策依据） -->
+    <section id="activity" class="view" role="tabpanel" aria-labelledby="tab-activity" hidden>
+      <header class="scene-head">
+        <div>
+          <span class="scene-kicker">QUIET JOURNAL · 行动日记</span>
+          <h2>她走过的足迹</h2>
+          <p>翻看她最近一次是怎么想的，以及每一次主动开口、动笔创作或选择不打扰的时刻。</p>
+        </div>
+        <select id="activity-target" hidden aria-label="记录页陪伴对象"></select>
+      </header>
+      <div id="activity-content" class="stack"></div>
+    </section>
+
+    <!-- 05 调校（设置） -->
+    <section id="settings" class="view" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <header class="scene-head">
+        <div>
+          <span class="scene-kicker">ROOM CALIBRATION · 画室调校</span>
+          <h2>安静陪伴的边界与设定</h2>
+          <p>支持关键词检索与分组直达，保存后即时生效，无需重启。</p>
+        </div>
+      </header>
+      <form id="config-form" class="settings-shell"><div id="config-fields"></div></form>
+    </section>
+  </main>
+
+  <!-- 右侧滑出「画室刻度与静音抽屉」：把后台才看的额度、多对象、自检全部收进抽屉，还首页一片干净 -->
+  <div id="meter-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="meter-drawer" class="meter-drawer" aria-label="今日刻度、静音与对象抽屉" aria-hidden="true">
+    <div class="drawer-head">
+      <div>
+        <span class="scene-kicker">STUDIO METER · 画室刻度</span>
+        <h3>额度、免打扰与自检</h3>
+      </div>
+      <button id="meter-close" class="tool-icon" type="button" aria-label="关闭抽屉">×</button>
+    </div>
+
+    <div class="drawer-body stack">
+      <section class="drawer-block">
+        <div class="drawer-block-head">
+          <h4>实时概览</h4>
+          <span class="hint">点击直达对应房间</span>
+        </div>
+        <div id="metrics" class="drawer-metrics" aria-label="实时概览刻度"></div>
+      </section>
+
+      <section class="drawer-block">
+        <div class="drawer-block-head">
+          <h4>今日额度与免打扰</h4>
+          <div class="actions">
+            <select id="overview-target" hidden aria-label="总览页陪伴对象"></select>
+            <span id="updated-at" class="hint mono"></span>
+          </div>
+        </div>
+        <div id="usage" class="stack"></div>
+      </section>
+
+      <section class="drawer-block">
+        <div class="drawer-block-head">
+          <h4>屋檐下的人</h4>
+          <button id="manage-targets" class="btn-small" type="button">管理对象</button>
+        </div>
+        <div id="sessions" class="stack tight"></div>
+      </section>
+
+      <details class="panel" id="diagnostics-panel">
+        <summary>
+          <span>运行自检</span>
+          <span class="hint">平台、会话、人格与模型</span>
+        </summary>
+        <div class="panel-body stack">
+          <div class="row wrap" style="justify-content:space-between">
+            <span class="hint">检查发送通道与模型配置健康度。</span>
+            <button id="run-diag" class="btn-small" type="button">运行自检</button>
+          </div>
+          <div id="diag-out" class="stack tight"><p class="hint">点击“运行自检”查看详细报告。</p></div>
+        </div>
+      </details>
+
+      <div class="drawer-foot mono">
+        <span>THE QUIET STUDIO</span>
+        <span id="ui-version"></span>
+      </div>
+    </div>
+  </aside>
+
+  <!-- 底部居中悬浮玻璃 Dock（废除传统侧栏/顶栏，沉浸式空间漫游） -->
+  <nav class="room-dock tabs" role="tablist" aria-label="房间导航">
+    <button class="tab active" id="tab-overview" data-tab="overview" role="tab" aria-selected="true" aria-controls="overview" type="button">
+      <svg class="icon" viewBox="0 0 18 18"><circle cx="9" cy="9" r="5.5"/><path d="M9 5.5v3.5l2.2 1.4"/></svg>
+      <span>此刻</span>
+    </button>
+    <button class="tab" id="tab-plans" data-tab="plans" role="tab" aria-selected="false" aria-controls="plans" type="button">
+      <svg class="icon" viewBox="0 0 18 18"><path d="M4.2 3.2h9.6v11.6H4.2z"/><path d="M6.8 6.8h4.4M6.8 9.6h4.4M6.8 12.2h2.8"/></svg>
+      <span>手账</span>
+    </button>
+    <button class="tab" id="tab-works" data-tab="works" role="tab" aria-selected="false" aria-controls="works" type="button">
+      <svg class="icon" viewBox="0 0 18 18"><rect x="2.6" y="3.2" width="12.8" height="11.6" rx="1"/><circle cx="6.5" cy="7" r="1.2"/><path d="M3.2 13.4l3.5-3.4 2.5 2.4 2.4-2.2 3.2 3.2"/></svg>
+      <span>画墙</span>
+    </button>
+    <button class="tab" id="tab-activity" data-tab="activity" role="tab" aria-selected="false" aria-controls="activity" type="button">
+      <svg class="icon" viewBox="0 0 18 18"><path d="M3.5 4.5h11M3.5 9h8.5M3.5 13.5h6"/></svg>
+      <span>日记</span>
+    </button>
+    <button class="tab" id="tab-settings" data-tab="settings" role="tab" aria-selected="false" aria-controls="settings" type="button">
+      <svg class="icon" viewBox="0 0 18 18"><path d="M3 5.5h12M3 9h12M3 12.5h12"/><circle cx="6.5" cy="5.5" r="1.4"/><circle cx="11.5" cy="9" r="1.4"/><circle cx="7.5" cy="12.5" r="1.4"/></svg>
+      <span>调校</span>
+    </button>
+  </nav>
 </body>
 </html>
