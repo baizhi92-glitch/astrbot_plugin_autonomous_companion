@@ -7,6 +7,7 @@ let workSearch = "";
 let workSearchComposing = false;
 let workPage = 0;
 let workTarget;
+let outboxDrawerOpen = false;
 const workPageSize = 20;
 const compileSelection = new Set();
 const referenceProducers = new Set(["safe_read", "file_hash", "autonomous_read_file", "read_file", "autonomous_list_files", "autonomous_search_files"]);
@@ -32,7 +33,7 @@ const workKindMarks = {
   video: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>',
 };
 const outboxStates = {
-  pending: { label: "待分享", tone: "" },
+  pending: { label: "待分享", tone: "accent" },
   sending: { label: "发送中", tone: "warn" },
   sent: { label: "已交给平台", tone: "ok" },
   uncertain: { label: "结果待确认", tone: "warn" },
@@ -40,9 +41,7 @@ const outboxStates = {
   discarded: { label: "已丢弃", tone: "" },
 };
 
-function worksSession() {
-  return selectedSession("works-target");
-}
+function worksSession() { return selectedSession("works-target"); }
 
 function uniqueLibrary(works, marks = {}) {
   const groups = new Map();
@@ -51,7 +50,6 @@ function uniqueLibrary(works, marks = {}) {
   for (const item of works) {
     const digest = item.kind === "text" ? item.content_hash : item.kind === "image" ? item.image_digest : "";
     let key = digest ? `${item.kind}:${digest}` : `id:${item.id}`;
-    // Show identical archived and active images separately so grouping never hides a live copy.
     if (item.kind === "image") key += marks["id:" + item.id] ? ":archived" : ":active";
     let entry = groups.get(key);
     if (!entry) {
@@ -120,7 +118,6 @@ function workSeriesIndex(library) {
       manuscripts.set(title, list);
     }
   }
-  // Edition links and numbered manuscript headings are evidence; a shared title alone is not.
   for (const [title, items] of manuscripts) {
     if (!verified.has(title)) continue;
     for (const item of items) {
@@ -154,6 +151,14 @@ async function downloadWork(session, item) {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
+function setOutboxDrawer(open) {
+  outboxDrawerOpen = Boolean(open);
+  const outboxEl = $("works-outbox-panel");
+  const backdrop = $("works-outbox-backdrop");
+  if (outboxEl && outboxEl.classList) outboxEl.classList.toggle("is-drawer-open", outboxDrawerOpen);
+  if (backdrop && backdrop.classList) backdrop.classList.toggle("is-open", outboxDrawerOpen);
+}
+
 function renderWorks(openWorkId) {
   const s = worksSession();
   if (workSearchComposing && s?.umo === workTarget) return;
@@ -165,11 +170,7 @@ function renderWorks(openWorkId) {
     workTarget = undefined;
     compileSelection.clear();
     filters.innerHTML = "";
-    host.innerHTML = `<section class="works-empty" aria-labelledby="works-start-title">
-      <span class="works-kicker">开始使用</span>
-      <h3 id="works-start-title">先添加一个陪伴对象</h3>
-      <p class="hint">先在「设置」填写要陪伴的 QQ 号，再回到这里选择对象并录入作品。</p>
-    </section>`;
+    host.innerHTML = `<section class="works-empty"><h3>先添加一个陪伴对象</h3><p class="hint">请先前往「设定」填写 QQ 号，再回到画廊收藏她的作品。</p></section>`;
     return;
   }
   if (workTarget !== s.umo) {
@@ -206,7 +207,7 @@ function renderWorks(openWorkId) {
   const saved = s.state.saved_works || [];
   const pendingCount = outbox.filter(item => item.status === "pending").length;
   const referenceCount = section.filter(item => item.reference_only).length;
-  const shelfTitle = `${showArchivedWorks ? "已移出的" : ""}${showWorkReferences ? "引用资料" : "创作成果"}`;
+  const shelfTitle = `${showArchivedWorks ? "已移出的" : ""}${showWorkReferences ? "引用资料" : "画廊与书架"}`;
   const firstRun = !library.length;
   const focusedFilter = document.activeElement?.closest("#work-filters button, #work-search, #works-management > summary");
   const searchSelection = focusedFilter?.id === "work-search" ? [focusedFilter.selectionStart, focusedFilter.selectionEnd] : null;
@@ -214,179 +215,191 @@ function renderWorks(openWorkId) {
   const openSeries = new Set([...host.querySelectorAll("[data-work-series][open]")].map(card => card.dataset.workSeries));
 
   filters.innerHTML = `
-    <section class="works-start" aria-labelledby="works-guide-title">
-      <div>
-        <span class="works-kicker">作品索引</span>
-        <h3 id="works-guide-title">${firstRun ? "把作品收进目录" : "浏览、整理，再分享"}</h3>
-        <p class="hint">${firstRun ? "可将陪伴作品同步到当前目录，或添加手头已有的文本。" : "打开条目即可阅读或预览。要分享时，先将作品加入成果箱，再确认发送。"}</p>
-      </div>
-      <div class="actions" role="group" aria-label="作品快捷操作">
-        <button id="sync-companion" ${firstRun ? 'class="btn-primary"' : ""} type="button">同步陪伴作品</button>
-        <button id="add-text-work" type="button">添加文本作品</button>
-        <button id="jump-works-outbox" class="btn-ghost" type="button">查看成果箱</button>
-      </div>
-    </section>
-    <div class="works-tools">
-      <section class="works-filter-box" aria-labelledby="works-filter-title">
-        <h3 id="works-filter-title">浏览筛选</h3>
-        <label class="works-search" for="work-search">搜索目录<input id="work-search" type="text" inputmode="search" value="${escapeHTML(workSearch)}" placeholder="系列名、作品标题或路径"></label>
-        <div class="works-filter-row" role="group" aria-labelledby="works-shelf-label">
-          <span id="works-shelf-label" class="hint">范围</span>
-          <div class="actions">
-            <button class="chip ${showWorkReferences ? "active" : ""}" id="filter-work-references" type="button" aria-pressed="${showWorkReferences}">引用资料 ${referenceCount}</button>
-            <button class="chip ${companionOnly ? "active" : ""}" id="filter-companion" type="button" aria-pressed="${companionOnly}">只看陪伴作品</button>
-            <button class="chip ${showArchivedWorks ? "active" : ""}" id="toggle-archived" type="button" aria-pressed="${showArchivedWorks}">已移出 ${archivedCount}</button>
-          </div>
+    <div class="works-bar">
+      <div class="works-bar-top">
+        <div class="works-search-wrap">
+          <input id="work-search" type="text" inputmode="search" value="${escapeHTML(workSearch)}" placeholder="搜索系列名、作品标题或路径…" aria-label="搜索作品目录">
         </div>
-        <div class="works-filter-row" role="group" aria-labelledby="works-kind-label">
-          <span id="works-kind-label" class="hint">类型</span>
-          <div class="actions">
-            ${[["all", "全部"], ...Object.entries(workKinds)].map(([kind, label]) =>
-              `<button class="chip ${workFilter === kind ? "active" : ""}" data-filter="${kind}" type="button" aria-pressed="${workFilter === kind}">${label} ${catalogue.filter(entry => kind === "all" || entry.items[0].display_kind === kind).length}</button>`).join("")}
-          </div>
+        <div class="actions">
+          <button id="sync-companion" class="btn-small ${firstRun ? "btn-primary" : ""}" type="button">同步陪伴作品</button>
+          <button id="add-text-work" class="btn-small" type="button">+ 添加文本</button>
+          <button id="jump-works-outbox" class="btn-small ${pendingCount ? "btn-rose" : "btn-primary"}" type="button">成果箱${pendingCount ? ` <span class="outbox-badge">${pendingCount}</span>` : ""}</button>
         </div>
-      </section>
+      </div>
+
+      <div class="works-filter-strips">
+        <div class="actions" role="group" aria-label="按类型筛选">
+          ${[["all", "全部"], ...Object.entries(workKinds)].map(([kind, label]) =>
+            `<button class="chip ${workFilter === kind ? "active" : ""}" data-filter="${kind}" type="button" aria-pressed="${workFilter === kind}">${label} ${catalogue.filter(entry => kind === "all" || entry.items[0].display_kind === kind).length}</button>`).join("")}
+        </div>
+        <div class="actions" role="group" aria-label="范围筛选">
+          <button class="chip ${showWorkReferences ? "active" : ""}" id="filter-work-references" type="button" aria-pressed="${showWorkReferences}">引用资料 ${referenceCount}</button>
+          <button class="chip ${companionOnly ? "active" : ""}" id="filter-companion" type="button" aria-pressed="${companionOnly}">只看陪伴作品</button>
+          <button class="chip ${showArchivedWorks ? "active" : ""}" id="toggle-archived" type="button" aria-pressed="${showArchivedWorks}">已移出 ${archivedCount}</button>
+        </div>
+      </div>
+
       <details class="panel works-management" id="works-management" ${managementOpen ? "open" : ""}>
-        <summary><span>整理目录</span><span class="hint">补录 · 合订</span></summary>
-        <div class="panel-body stack">
-          <div class="actions" role="group" aria-label="目录整理操作">
-            <button id="rescan-works" type="button">补录文本作品</button>
-            <button id="compile-works" type="button">合并已完结章节</button>
-          </div>
-          <p class="hint">合订前可在正文条目中选章；原章保留，不会自动发送。</p>
+        <summary><span>整理目录 · 补录文本 & 章节合订</span><span class="hint" id="works-selection-count" aria-live="polite">已选 ${compileSelection.size} 项（跨页保留）</span></summary>
+        <div class="panel-body row wrap" style="justify-content:space-between">
           <div class="actions">
-            <span class="hint" id="works-selection-count" aria-live="polite">已选 ${compileSelection.size} 项（跨页保留）</span>
-            <button id="clear-works-selection" class="btn-ghost" type="button" ${compileSelection.size ? "" : "disabled"}>清除选择</button>
+            <button id="rescan-works" class="btn-small" type="button">补录文本作品</button>
+            <button id="compile-works" class="btn-small btn-primary" type="button">合并已完结章节</button>
+            <button id="clear-works-selection" class="btn-small btn-ghost" type="button" ${compileSelection.size ? "" : "disabled"}>清除选择</button>
           </div>
+          <span class="hint">合订前在正文条目中勾选举章；原章保留，不会自动发送。</span>
         </div>
       </details>
-    </div>
-    <div class="works-sync hint">
-      <p>${escapeHTML(s.state.companion_library_status || "陪伴作品同步：等待首次同步")}</p>
-      ${s.state.companion_status ? `<p>${escapeHTML(s.state.companion_status)}</p>` : ""}
+
+      <div class="works-sync-line">
+        <span>${escapeHTML(s.state.companion_library_status || "陪伴作品同步：等待首次同步")}</span>
+        ${s.state.companion_status ? `<span>${escapeHTML(s.state.companion_status)}</span>` : ""}
+      </div>
     </div>`;
 
-  host.innerHTML = `
-    <section class="works-catalogue" aria-labelledby="works-catalogue-title">
-      <header class="works-section-head">
-        <div><span class="works-kicker">01 / 目录</span><h3 id="works-catalogue-title" tabindex="-1">${shelfTitle}</h3></div>
-        <span class="works-count">${entries.length} 项 · 按最近更新</span>
-      </header>
-      <div id="work-list">
-      ${pageEntries.map(entry => {
-        const { title, items } = entry;
-        if (title) items.sort((a, b) => series.get(a.id).order - series.get(b.id).order);
-        const contents = items.map(item => {
-          const kind = workKinds[item.display_kind] || "作品";
-          const source = workSourceLabels[item.producer] || item.producer || "来源未记录";
-          const status = item.status === "finished" ? "完稿" : item.status === "drafting" ? "草稿" : "";
-          const date = item.modified_at ? new Date(item.modified_at * 1000) : null;
-          const usable = ["local", "inline", "remote"].includes(item.availability);
-          const isDraft = item.status === "drafting" && item.producer === "autonomous_save_work";
-          const id = escapeHTML(item.id);
-          return `<details class="work works-entry" data-work-id="${id}">
-          <summary>
-            <span class="works-mark" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24">${workKindMarks[item.display_kind] || workKindMarks.file}</svg></span>
-            <span class="works-entry-copy">
-              <span class="works-entry-index">
-                <span class="work-kind">${kind}</span>
-                ${date && Number.isFinite(date.getTime()) ? `<time class="work-meta" datetime="${date.toISOString()}">${escapeHTML(date.toLocaleDateString())}</time>` : ""}
-              </span>
-              <span class="work-title">${escapeHTML(item.title || "未命名作品")}</span>
-              <span class="works-entry-info">
-                <span class="works-source">${escapeHTML(source)}${item.records.length > 1 ? ` · ${item.records.length} 条来源记录` : ""}</span>
-                ${status ? `<span class="pill">${status}</span>` : ""}
-                ${Number.isFinite(item.media_duration) && item.media_duration > 0 ? `<span class="pill">${item.media_duration.toFixed(1)} 秒</span>` : ""}
-                ${series.get(item.id)?.sections?.length ? `<span class="pill">含编号 ${escapeHTML(series.get(item.id).sections.join("、"))}</span>` : ""}
-                ${item.archive_status === "saved" && item.availability === "local" ? '<span class="pill ok">已备份</span>' : ""}
-                ${!["local", "inline"].includes(item.availability) ? `<span class="pill warn">${availabilityLabels[item.availability] || "来源不可用"}</span>` : ""}
-              </span>
-            </span>
-            <span class="works-chevron" aria-hidden="true"></span>
-          </summary>
-          <div class="works-entry-body">
-            <div class="work-detail"></div>
-            <div>
-              <div class="actions" role="group" aria-label="作品操作">
-                ${selectable.has(item.id) ? `<label class="check works-compile-check"><input type="checkbox" data-compile-id="${id}" ${compileSelection.has(item.id) ? "checked" : ""}><span>选择此项合订</span></label>` : ""}
-                ${isDraft ? `<button data-finalize-draft="${id}" type="button" class="btn-primary">定稿</button>` : ""}
-                ${usable ? `<button data-share="${id}" type="button">加入成果箱</button>` : ""}
-                ${item.kind === "image" && item.availability === "remote" ? `<button data-save-image="${id}" type="button">补存本地图片</button>` : ""}
-                ${item.availability === "local" ? `<button data-download="${id}" type="button">下载原文件</button>` : ""}
-                <button data-organize="${id}" type="button">${showArchivedWorks ? "恢复到作品库" : "移出作品库"}</button>
-                ${showArchivedWorks && !(item.kind === "image" && item.aliases.length > 1) ? `<button data-delete-work="${id}" type="button" class="btn-danger">彻底删除</button>` : ""}
-                ${item.chapter_ids?.length && !showArchivedWorks ? `<button data-archive-chapters="${id}" type="button">收起已合订章节</button>` : ""}
-              </div>
-              ${isDraft ? `<details class="work works-history"><summary>草稿版本记录</summary><div class="works-history-body" aria-live="polite"></div></details>` : ""}
-              <div class="works-provenance">
-                <p class="works-kicker">来源记录</p>
-                <ul>
-                  ${item.records.map(row => `<li>
-                    <span>${escapeHTML(workSourceLabels[row.producer] || row.producer || "来源未记录")}</span>
-                    <span class="pill">${escapeHTML(availabilityLabels[row.availability] || "来源不可用")}</span>
-                    ${row.path || row.url ? `<span class="works-path">${escapeHTML(row.path || row.url)}</span>` : ""}
-                    ${row.archive_error ? `<span class="works-path">备份失败：${escapeHTML(row.archive_error)}</span>` : ""}
-                  </li>`).join("")}
-                </ul>
-              </div>
-            </div>
+  const renderCard = (item, inSeries = false) => {
+    const kind = workKinds[item.display_kind] || "作品";
+    const source = workSourceLabels[item.producer] || item.producer || "来源未记录";
+    const status = item.status === "finished" ? "完稿" : item.status === "drafting" ? "草稿" : "";
+    const date = item.modified_at ? new Date(item.modified_at * 1000) : null;
+    const dateStr = date && Number.isFinite(date.getTime()) ? date.toLocaleDateString() : "";
+    const usable = ["local", "inline", "remote"].includes(item.availability);
+    const isDraft = item.status === "drafting" && item.producer === "autonomous_save_work";
+    const isImage = item.kind === "image";
+    const id = escapeHTML(item.id);
+    const coverHtml = isImage
+      ? `<div class="works-cover"><span class="works-thumb-frame" title="点击打开全屏灯箱"><svg class="icon" style="width:28px;height:28px" viewBox="0 0 24 24">${workKindMarks.image}</svg></span></div>`
+      : `<div class="works-cover"><div class="works-book-cover is-single"><span class="book-kicker">${escapeHTML(kind)} · ${escapeHTML(status || source)}</span><span class="book-title">${escapeHTML(item.title || "未命名作品")}</span><span class="book-foot"><span>${escapeHTML(dateStr)}</span><span>展开阅读 →</span></span></div></div>`;
+
+    return `<details class="work works-entry ${isImage ? "is-image" : ""}" data-work-id="${id}">
+      <summary>
+        ${coverHtml}
+        <div class="works-card-meta">
+          <div class="works-entry-index">
+            <span class="work-kind">${kind}</span>
+            ${dateStr ? `<time class="work-meta" datetime="${date.toISOString()}">${escapeHTML(dateStr)}</time>` : ""}
+            ${status ? `<span class="pill ${item.status === "finished" ? "gold" : ""}">${status}</span>` : ""}
+            ${item.archive_status === "saved" && item.availability === "local" ? '<span class="pill ok">已备份</span>' : ""}
           </div>
-        </details>`;
-        }).join("");
-        return title ? `<details class="work works-entry works-series" data-work-series="${escapeHTML(title)}" ${openSeries.has(title) ? "open" : ""}>
-          <summary>
-            <span class="works-mark" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24">${workKindMarks.text}</svg></span>
-            <span class="works-entry-copy"><span class="work-kind">系列 · ${items.length} 项</span><span class="work-title">${escapeHTML(title)}</span></span>
-            <span class="works-chevron" aria-hidden="true"></span>
-          </summary>
-          <div class="works-entry-body works-series-items">${contents}</div>
-        </details>` : contents;
-      }).join("") || `<div class="works-empty">
-        <strong>${firstRun ? "目录还是空的" : "当前筛选下没有作品"}</strong>
-        <p class="hint">${firstRun ? "从上方同步陪伴作品或添加文本，已有本地文本也可在「整理目录」中补录。" : "试试调整搜索词、切换范围，或将类型切换到「全部」。"}</p>
-      </div>`}
+          <span class="work-title">${escapeHTML(item.title || "未命名作品")}</span>
+          <div class="works-entry-info">
+            <span class="works-source">${escapeHTML(source)}${item.records.length > 1 ? ` · ${item.records.length} 条来源` : ""}</span>
+            ${Number.isFinite(item.media_duration) && item.media_duration > 0 ? `<span class="pill">${item.media_duration.toFixed(1)} 秒</span>` : ""}
+            ${series.get(item.id)?.sections?.length ? `<span class="pill">含编号 ${escapeHTML(series.get(item.id).sections.join("、"))}</span>` : ""}
+            ${!["local", "inline"].includes(item.availability) ? `<span class="pill warn">${availabilityLabels[item.availability] || "来源不可用"}</span>` : ""}
+          </div>
+        </div>
+      </summary>
+      <div class="works-entry-body">
+        <div class="work-detail"></div>
+        <div class="stack">
+          <div class="actions" role="group" aria-label="作品操作">
+            ${selectable.has(item.id) ? `<label class="check works-compile-check"><input type="checkbox" data-compile-id="${id}" ${compileSelection.has(item.id) ? "checked" : ""}><span>选择此项合订</span></label>` : ""}
+            ${isDraft ? `<button data-finalize-draft="${id}" type="button" class="btn-small btn-primary">定稿</button>` : ""}
+            ${usable ? `<button data-share="${id}" type="button" class="btn-small btn-rose">加入成果箱</button>` : ""}
+            ${item.kind === "image" && item.availability === "remote" ? `<button data-save-image="${id}" type="button" class="btn-small">补存本地图片</button>` : ""}
+            ${item.availability === "local" ? `<button data-download="${id}" type="button" class="btn-small">下载原文件</button>` : ""}
+            <button data-organize="${id}" type="button" class="btn-small">${showArchivedWorks ? "恢复到作品库" : "移出作品库"}</button>
+            ${showArchivedWorks && !(item.kind === "image" && item.aliases.length > 1) ? `<button data-delete-work="${id}" type="button" class="btn-small btn-danger">彻底删除</button>` : ""}
+            ${item.chapter_ids?.length && !showArchivedWorks ? `<button data-archive-chapters="${id}" type="button" class="btn-small">收起已合订章节</button>` : ""}
+          </div>
+          ${isDraft ? `<details class="work works-history"><summary>草稿版本记录</summary><div class="works-history-body" aria-live="polite"></div></details>` : ""}
+          <div class="works-provenance">
+            <span class="hint">来源记录</span>
+            <ul>
+              ${item.records.map(row => `<li>
+                <span>${escapeHTML(workSourceLabels[row.producer] || row.producer || "来源未记录")}</span>
+                <span class="pill">${escapeHTML(availabilityLabels[row.availability] || "来源不可用")}</span>
+                ${row.path || row.url ? `<span class="works-path">${escapeHTML(row.path || row.url)}</span>` : ""}
+                ${row.archive_error ? `<span class="works-path">备份失败：${escapeHTML(row.archive_error)}</span>` : ""}
+              </li>`).join("")}
+            </ul>
+          </div>
+        </div>
       </div>
+    </details>`;
+  };
+
+  host.innerHTML = `
+    <div class="works-outbox-backdrop ${outboxDrawerOpen ? "is-open" : ""}" id="works-outbox-backdrop"></div>
+    <section aria-labelledby="works-catalogue-title">
+      <header class="works-stage-head">
+        <h3 id="works-catalogue-title" tabindex="-1">${shelfTitle}</h3>
+        <span class="works-count">${entries.length} 项 · 全画幅策展陈列</span>
+      </header>
+
+      <div id="work-list">
+        ${pageEntries.map(entry => {
+          const { title, items } = entry;
+          if (title) items.sort((a, b) => series.get(a.id).order - series.get(b.id).order);
+          const contents = items.map(item => renderCard(item, Boolean(title))).join("");
+          return title ? `<details class="work works-entry works-series" data-work-series="${escapeHTML(title)}" ${openSeries.has(title) ? "open" : ""}>
+            <summary>
+              <div class="works-cover">
+                <div class="works-book-cover">
+                  <span class="book-kicker">SERIES BOOKSHELF · 精装系列</span>
+                  <span class="book-title">${escapeHTML(title)}</span>
+                  <span class="book-foot"><span>共 ${items.length} 册 / 章</span><span>展开书架 →</span></span>
+                </div>
+              </div>
+              <div class="works-card-meta">
+                <div class="works-entry-index"><span class="work-kind">系列书架</span><span class="pill gold">${items.length} 项</span></div>
+                <span class="work-title">${escapeHTML(title)}</span>
+                <span class="works-source">点击展开全部章节与合订本</span>
+              </div>
+            </summary>
+            <div class="works-series-items">${contents}</div>
+          </details>` : contents;
+        }).join("") || `<div class="works-empty">
+          <strong>${firstRun ? "画廊还是空的" : "当前筛选下没有作品"}</strong>
+          <p class="hint">${firstRun ? "点上方「同步陪伴作品」或「添加文本」，收藏她的第一份创作。" : "试试清空搜索词或将类型切回「全部」。"}</p>
+        </div>`}
+      </div>
+
       ${pageCount > 1 ? `<nav class="actions works-pagination" aria-label="作品目录分页">
-        <button id="works-prev-page" type="button" ${workPage === 0 ? "disabled" : ""}>上一页</button>
+        <button id="works-prev-page" class="btn-small" type="button" ${workPage === 0 ? "disabled" : ""}>上一页</button>
         <span class="works-count" role="status">第 ${workPage + 1} / ${pageCount} 页</span>
-        <button id="works-next-page" type="button" ${workPage === pageCount - 1 ? "disabled" : ""}>下一页</button>
+        <button id="works-next-page" class="btn-small" type="button" ${workPage === pageCount - 1 ? "disabled" : ""}>下一页</button>
       </nav>` : ""}
     </section>
 
-    <section class="works-outbox" aria-labelledby="works-outbox-title">
-      <header class="works-section-head">
-        <div><span class="works-kicker">02 / 分享</span><h3 id="works-outbox-title" tabindex="-1">成果箱</h3></div>
-        <span class="works-count">${pendingCount} 待分享</span>
+    ${saved.length ? `<details class="panel" style="margin-top:20px">
+      <summary><span>保存回执</span><span class="hint">${saved.length} 份历史文本</span></summary>
+      <div class="panel-body stack tight">
+        ${saved.map(work => `<div><p>${escapeHTML(work.title)} · ${escapeHTML(work.characters)} 字符</p><p class="hint">${escapeHTML(work.path)}</p><p class="hint">陪伴作品库：${work.companion?.saved ? "已同步 · 项目 " + escapeHTML(work.companion.project_id) : "未同步 · " + escapeHTML(work.companion?.reason || "旧回执")}</p></div>`).join("")}
+      </div>
+    </details>` : ""}
+
+    ${pendingCount ? `<button id="outbox-dock-btn" class="outbox-dock" type="button">
+      <span class="pulse-dot" aria-hidden="true"></span>
+      <span>成果箱有 <strong>${pendingCount}</strong> 份待分享作品</span>
+    </button>` : ""}
+
+    <aside class="works-outbox ${outboxDrawerOpen ? "is-drawer-open" : ""}" id="works-outbox-panel" aria-labelledby="works-outbox-title">
+      <header class="row" style="justify-content:space-between">
+        <div><span class="editorial-kicker" style="margin:0 0 4px">DISPATCH TRAY</span><h3 id="works-outbox-title" tabindex="-1" style="font-family:var(--serif);font-size:20px">成果箱（${pendingCount} 待分享）</h3></div>
+        <button id="close-works-outbox" class="btn-small" type="button">收起</button>
       </header>
-      <p class="hint">加入时保存版本快照，只有确认后才发送；结果不确定时不自动重发。</p>
+      <p class="hint">加入时保存版本快照，只有你确认点击「发送」后才会寄出。</p>
       <div class="list">
         ${outbox.map(item => {
           const state = outboxStates[item.status] || { label: item.status, tone: "" };
           const id = escapeHTML(item.id);
           return `<article class="works-post">
-            <div class="works-post-copy">
-              <div class="item-title"><h4>${escapeHTML(item.title || "未命名成果")}</h4><span class="pill ${state.tone}">${escapeHTML(state.label)}</span></div>
-              ${item.reason ? `<p class="hint">${escapeHTML(item.reason)}</p>` : ""}
-              ${item.error ? `<p class="hint" data-tone="bad">${escapeHTML(item.error)}</p>` : ""}
-              ${item.content ? `<details class="work works-snapshot"><summary><span>查看保存的内容</span><span class="works-chevron" aria-hidden="true"></span></summary><div class="work-detail"><pre class="text-preview">${escapeHTML(previewText(item.content))}</pre>${String(item.content).length > 800 ? '<p class="hint">仅显示前 800 字符，发送时仍使用完整内容。</p>' : ""}</div></details>` : ""}
-            </div>
+            <div class="item-title"><h4>${escapeHTML(item.title || "未命名成果")}</h4><span class="pill ${state.tone}">${escapeHTML(state.label)}</span></div>
+            ${item.reason ? `<p class="hint">${escapeHTML(item.reason)}</p>` : ""}
+            ${item.error ? `<p class="hint" data-tone="bad">${escapeHTML(item.error)}</p>` : ""}
+            ${item.content ? `<details class="work"><summary><span class="work-title">查看保存的内容快照</span></summary><div class="work-detail"><pre class="text-preview">${escapeHTML(previewText(item.content))}</pre>${String(item.content).length > 800 ? '<p class="hint">仅显示前 800 字符，发送时使用完整内容。</p>' : ""}</div></details>` : ""}
             <div class="actions">
-              ${item.work_id ? `<button data-open-work="${escapeHTML(item.work_id)}" type="button">原作品</button>` : ""}
-              ${item.status === "failed" ? `<button data-outbox-retry="${id}" type="button">重新准备</button>` : ""}
-              ${item.status === "pending" ? `<button class="btn-primary" data-outbox-send="${id}" type="button">发送</button>` : ""}
-              ${!["sending", "discarded"].includes(item.status) ? `<button data-outbox-discard="${id}" type="button">丢弃</button>` : ""}
+              ${item.work_id ? `<button class="btn-small" data-open-work="${escapeHTML(item.work_id)}" type="button">原作品</button>` : ""}
+              ${item.status === "failed" ? `<button class="btn-small" data-outbox-retry="${id}" type="button">重新准备</button>` : ""}
+              ${item.status === "pending" ? `<button class="btn-small btn-rose" data-outbox-send="${id}" type="button">确认发送</button>` : ""}
+              ${!["sending", "discarded"].includes(item.status) ? `<button class="btn-small btn-ghost" data-outbox-discard="${id}" type="button">丢弃</button>` : ""}
             </div>
           </article>`;
-        }).join("") || '<p class="works-empty hint">还没有待分享成果。打开作品，选择「加入成果箱」。</p>'}
+        }).join("") || '<p class="empty">成果箱空空的。打开任意作品，点击「加入成果箱」。</p>'}
       </div>
-    </section>
-
-    ${saved.length ? `<details class="panel works-receipts">
-      <summary><span>保存回执</span><span class="hint">${saved.length} 份历史文本</span></summary>
-      <div class="panel-body stack">
-        ${saved.map(work => `<div><p>${escapeHTML(work.title)} · ${escapeHTML(work.characters)} 字符</p><p class="hint">${escapeHTML(work.path)}</p><p class="hint">陪伴作品库：${work.companion?.saved ? "已同步 · 项目 " + escapeHTML(work.companion.project_id) : "未同步 · " + escapeHTML(work.companion?.reason || "旧回执")}</p></div>`).join("")}
-      </div>
-    </details>` : ""}
+    </aside>
   `;
 
   const kindButtons = [...document.querySelectorAll("#work-filters [data-filter]")];
@@ -398,10 +411,7 @@ function renderWorks(openWorkId) {
   search.oninput = search.oncompositionend = event => {
     if (event.type === "compositionend") workSearchComposing = false;
     if (workSearchComposing || event.isComposing || (event.type !== "compositionend" && search.value === workSearch)) return;
-    if (search.value !== workSearch) {
-      workSearch = search.value;
-      workPage = 0;
-    }
+    if (search.value !== workSearch) { workSearch = search.value; workPage = 0; }
     renderWorks();
   };
   if (focusedFilter?.id) $(focusedFilter.id)?.focus();
@@ -418,7 +428,15 @@ function renderWorks(openWorkId) {
       };
     }
   }
-  $("jump-works-outbox").onclick = () => $("works-outbox-title").focus();
+  const openDrawer = () => { setOutboxDrawer(true); $("works-outbox-title").focus(); };
+  $("jump-works-outbox").onclick = openDrawer;
+  const dockBtn = $("outbox-dock-btn");
+  if (dockBtn) dockBtn.onclick = openDrawer;
+  const closeOutbox = $("close-works-outbox");
+  if (closeOutbox) closeOutbox.onclick = () => setOutboxDrawer(false);
+  const backdrop = $("works-outbox-backdrop");
+  if (backdrop) backdrop.onclick = () => setOutboxDrawer(false);
+
   $("filter-work-references").onclick = () => { showWorkReferences = !showWorkReferences; companionOnly = false; workFilter = "all"; workPage = 0; renderWorks(); };
   $("filter-companion").onclick = () => { companionOnly = !companionOnly; workPage = 0; renderWorks(); };
   $("sync-companion").onclick = () => perform({ umo: s.umo, action: "companion_sync" });
@@ -502,6 +520,7 @@ function renderWorks(openWorkId) {
           label.textContent = version.saved_at && Number.isFinite(date.getTime()) ? date.toLocaleString() : "保存时间未知";
           const restore = document.createElement("button");
           restore.type = "button";
+          restore.className = "btn-small";
           restore.textContent = "恢复此版本";
           restore.onclick = async () => {
             if (await pageConfirm("恢复此历史版本作为当前草稿？不会自动定稿或发送。")) {
@@ -533,6 +552,7 @@ function renderWorks(openWorkId) {
   });
   document.querySelectorAll("[data-open-work]").forEach(button => {
     button.onclick = () => {
+      setOutboxDrawer(false);
       const id = button.dataset.openWork;
       const index = entries.findIndex(entry => entry.items.some(item => item.aliases.includes(id)));
       if (index < 0) { notice("原作品不在当前筛选或目录中。"); return; }
@@ -554,4 +574,7 @@ function renderWorks(openWorkId) {
   });
 }
 
-$("works-target").onchange = () => renderWorks();
+$("works-target").onchange = () => {
+  if (typeof selectGlobalTarget === "function") selectGlobalTarget($("works-target").value);
+  else renderWorks();
+};

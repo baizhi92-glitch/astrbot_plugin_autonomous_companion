@@ -2,28 +2,39 @@
 let data = null, bridge = null, busy = false, dirty = false, loadedForm = false, refreshing = false;
 let connectionFailed = false;
 let activeTab = "overview";
+let activeGlobalUmo = "";
+let activityFilter = "all";
+let settingsSearchQuery = "";
 let noticeTimer = 0;
 const rendered = {};
 
+const TAB_LABELS = {
+  overview: "总览",
+  plans: "计划簿",
+  works: "画廊",
+  activity: "手记",
+  settings: "设定",
+};
+const TARGET_SELECT_IDS = ["overview-target", "plans-target", "works-target", "activity-target"];
+
 function notice(text, tone = "") {
-  $("notice-text").textContent = text;
-  $("notice").dataset.tone = tone;
-  $("notice").hidden = false;
+  const el = $("notice");
+  if (!el) return;
+  el.textContent = text;
+  el.dataset.tone = tone;
+  el.hidden = false;
   clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(() => { $("notice").hidden = true; }, tone === "bad" ? 20000 : 9000);
+  noticeTimer = setTimeout(() => { el.hidden = true; }, tone === "bad" ? 20000 : 9000);
 }
 
-function tab(name) {
-  activeTab = name;
-  document.querySelectorAll(".view").forEach(element => { element.hidden = element.id !== name; });
-  document.querySelectorAll(".tab").forEach(element => {
-    const on = element.dataset.tab === name;
-    element.classList.toggle("active", on);
-    element.setAttribute("aria-selected", String(on));
-    element.tabIndex = on ? 0 : -1;
-    if (on) $("current-view").textContent = element.querySelector(".tab-label")?.textContent || "总览";
-  });
-  renderView(name);
+function setStatusPill(text, tone) {
+  const pill = $("plugin-status");
+  if (!pill) return;
+  const label = $("plugin-status-text");
+  if (label) label.textContent = text;
+  else pill.textContent = text;
+  if (tone) pill.dataset.tone = tone;
+  else delete pill.dataset.tone;
 }
 
 async function api(method, endpoint, body) {
@@ -39,43 +50,21 @@ async function api(method, endpoint, body) {
   }
 }
 
-async function refresh() {
-  if (busy || refreshing || activePageDialogs) return;
-  refreshing = true;
-  try {
-    data = await api("GET", "snapshot");
-    if (data.ui_revision !== "ui-3.0") notice("网页已更新，但后台仍是旧版接口，请重载「我只在乎你」插件后再刷新。", "bad");
-    if (!activePageDialogs) render();
-    $("updated").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN");
-    $("live").textContent = data.enabled ? "心跳已启用" : "已暂停";
-    $("live").className = "pill " + (data.enabled ? "ok" : "");
-    if (connectionFailed) {
-      notice("连接已恢复，状态已更新。", "ok");
-      connectionFailed = false;
-    }
-  } catch (error) {
-    connectionFailed = true;
-    notice("读取失败：" + error.message + "；当前显示上次成功读取的数据。", "bad");
-    $("live").textContent = "连接失败";
-    $("live").className = "pill bad";
-  } finally {
-    refreshing = false;
-  }
-}
-
 function sessions() {
-  const all = new Map(data.sessions.map(item => [item.umo, item]));
-  data.targets.forEach(umo => { if (!all.has(umo)) all.set(umo, { umo, active: true, running: false, state: {} }); });
+  const all = new Map((data.sessions || []).map(item => [item.umo, item]));
+  (data.targets || []).forEach(umo => { if (!all.has(umo)) all.set(umo, { umo, active: true, running: false, state: {} }); });
   return [...all.values()].filter(item => item.active);
 }
 
 function displayName(session) {
-  return session.state.identity?.user_name || session.umo.split(":").slice(2).join(":");
+  return session.state?.identity?.user_name || String(session.umo || "").split(":").slice(2).join(":") || session.umo || "对象";
 }
 
 function selectedSession(id) {
   const select = $(id);
-  return select ? sessions().find(session => session.umo === select.value) : undefined;
+  const list = sessions();
+  if (!select) return list[0];
+  return list.find(session => session.umo === select.value) || list[0];
 }
 
 function changed(key, value) {
@@ -83,6 +72,93 @@ function changed(key, value) {
   if (rendered[key] === next) return false;
   rendered[key] = next;
   return true;
+}
+
+function updateSwitcherAvatar(umo) {
+  const avatar = $("switcher-avatar");
+  if (!avatar || !data) return;
+  const list = sessions();
+  const s = list.find(item => item.umo === umo) || list[0];
+  if (!s) return;
+  avatar.textContent = (displayName(s) || "伴").slice(0, 1);
+}
+
+function syncTargetValue(umo) {
+  activeGlobalUmo = umo || "";
+  const globalSelect = $("global-target");
+  if (globalSelect && globalSelect.value !== umo) globalSelect.value = umo;
+  TARGET_SELECT_IDS.forEach(id => {
+    const el = $(id);
+    if (el) {
+      el.value = umo;
+      el.dataset.previous = umo;
+    }
+  });
+  updateSwitcherAvatar(umo);
+}
+
+async function selectGlobalTarget(nextUmo) {
+  if (!nextUmo || nextUmo === activeGlobalUmo) return;
+  if (typeof plansHasUnsaved === "function" && plansHasUnsaved()) {
+    const ok = await pageConfirm("当前计划页有未保存的编辑，切换对象会丢弃，是否继续？");
+    if (!ok) {
+      syncTargetValue(activeGlobalUmo);
+      return;
+    }
+  }
+  syncTargetValue(nextUmo);
+  rendered.usage = "";
+  rendered.activity = "";
+  renderView(activeTab);
+}
+
+function fillTargets(list) {
+  const signature = list.map(item => [item.umo, displayName(item)]);
+  const validUmos = new Set(list.map(s => s.umo));
+  let chosen = activeGlobalUmo && validUmos.has(activeGlobalUmo) ? activeGlobalUmo : "";
+  if (!chosen) {
+    for (const id of TARGET_SELECT_IDS) {
+      const val = $(id)?.value;
+      if (val && validUmos.has(val)) { chosen = val; break; }
+    }
+  }
+  if (!chosen && list[0]) chosen = list[0].umo;
+  activeGlobalUmo = chosen;
+
+  const globalWrap = $("global-switcher-wrap");
+  if (globalWrap) globalWrap.hidden = !list.length;
+  updateSwitcherAvatar(chosen);
+
+  if (!changed("targets", [signature, chosen])) return;
+  const options = list.map(item => `<option value="${escapeHTML(item.umo)}">${escapeHTML(displayName(item))}</option>`).join("");
+  const globalSelect = $("global-target");
+  if (globalSelect) {
+    globalSelect.innerHTML = options || '<option value="">尚未添加对象</option>';
+    if (chosen) globalSelect.value = chosen;
+    globalSelect.disabled = !list.length;
+  }
+  TARGET_SELECT_IDS.forEach(id => {
+    const select = $(id);
+    if (!select) return;
+    select.innerHTML = options || '<option value="">尚未添加对象</option>';
+    if (chosen) select.value = chosen;
+    select.dataset.previous = select.value;
+    select.disabled = !list.length;
+  });
+}
+
+function tab(name) {
+  activeTab = name;
+  document.querySelectorAll(".view").forEach(element => { element.hidden = element.id !== name; });
+  document.querySelectorAll(".tab").forEach(element => {
+    const on = element.dataset.tab === name;
+    element.classList.toggle("active", on);
+    element.setAttribute("aria-selected", String(on));
+    element.tabIndex = on ? 0 : -1;
+  });
+  const crumb = $("crumb-section");
+  if (crumb) crumb.textContent = TAB_LABELS[name] || name;
+  renderView(name);
 }
 
 const metricIcons = {
@@ -98,81 +174,186 @@ function metricIcon(name) {
   return `<svg class="icon" viewBox="0 0 18 18" aria-hidden="true" focusable="false">${metricIcons[name]}</svg>`;
 }
 
-function renderMetrics(list) {
-  if (changed("welcome", [list.length, data.enabled, data.config?.targets?.length])) {
-    const configured = list.length > 0;
-    $("overview-title").textContent = configured ? "陪伴近况" : "从一次自然的陪伴开始";
-    $("welcome-description").textContent = configured
-      ? (data.enabled ? "在这里查看陪伴状态、下一次判断和已保存的作品。" : "主动陪伴目前已停用。你仍可以查看之前的计划、作品和记录。")
-      : data.config?.targets?.length ? "已有对象配置，但暂时没有可用的私聊。检查 QQ 平台是否在线、配置是否正确。" : "为一个对象开启陪伴，Bot 会在合适的时候自己判断要不要开口，也可以安静地做事。";
-    const action = $("welcome-action");
-    action.dataset.jump = configured ? "plans" : "settings";
-    action.textContent = configured ? "查看陪伴计划 ↗" : "设置陪伴对象 ↗";
-    $("first-steps").hidden = configured;
-    $("metrics").hidden = !configured;
+function renderHeroStage(list) {
+  const slot = $("hero-stage");
+  if (!slot) return;
+  if (!list.length) {
+    slot.innerHTML = `
+      <section class="onboarding-stage">
+        <div class="stage-persona">
+          <span class="stage-eyebrow">ATELIER SANCTUARY · 自主陪伴工作台</span>
+          <h2 style="font-family:var(--serif);font-size:clamp(28px,3.4vw,40px);color:#fffaf4;line-height:1.2">她也在安静地记挂你</h2>
+          <p style="color:var(--obsidian-muted);font-size:14px;max-width:48ch">${data.config?.targets?.length ? "已有对象配置，但暂时没有可用的私聊。请检查 QQ 平台是否在线、配置是否正确。" : "这里用来观察她的自主心率、安排下一次想请她做的事，也在画廊与书房里收藏她为你写下与画下的每一份作品。"}</p>
+          <div class="actions">
+            <button id="go-setup-btn" class="btn-rose" type="button">添加第一位陪伴对象</button>
+            <button id="go-works-btn" class="btn-dark-ghost" type="button">先参观画廊</button>
+          </div>
+        </div>
+        <ol class="onboarding-steps">
+          <li><em>01</em><div><b>填入 QQ 号</b><span>前往设定页填入想陪伴的私聊账号，其余参数开箱即用。</span></div></li>
+          <li><em>02</em><div><b>运行一次自检</b><span>确认平台连接、会话与模型配置就绪。</span></div></li>
+          <li><em>03</em><div><b>轻声开启陪伴</b><span>可随时请她立即判断，或在免打扰条中一键静音。</span></div></li>
+        </ol>
+      </section>`;
+    const setupBtn = $("go-setup-btn");
+    if (setupBtn) setupBtn.onclick = () => tab("settings");
+    const worksBtn = $("go-works-btn");
+    if (worksBtn) worksBtn.onclick = () => tab("works");
+    return;
   }
+
+  const s = selectedSession("overview-target") || list[0];
+  const turn = s.state.last_turn || {};
+  const progress = s.state.progress || {};
+  const label = displayName(s);
+  const avatar = (label || "伴").slice(0, 1);
+  const speakAt = s.state.next_speak_at;
+  const pausedUntil = s.state.pause_until > Date.now() / 1000 ? s.state.pause_until : 0;
+  const stateChip = s.running
+    ? `<span class="pill accent"><span class="pulse-dot"></span>正在行动</span>`
+    : pausedUntil
+    ? `<span class="pill warn">静音至 ${timeShort(pausedUntil)}</span>`
+    : data.enabled
+    ? `<span class="pill ok">心率平稳</span>`
+    : `<span class="pill">自主陪伴已暂停</span>`;
+
+  slot.innerHTML = `
+    <section class="sanctuary-stage">
+      <div class="stage-grid">
+        <div class="stage-persona">
+          <span class="stage-eyebrow">CURRENT FOCUS · 陪伴聚光灯</span>
+          <div class="stage-headline">
+            <div class="stage-monogram" aria-hidden="true">${escapeHTML(avatar)}</div>
+            <div class="stage-title-wrap">
+              <h2>${escapeHTML(label)}</h2>
+              <div class="stage-subtitle">
+                ${stateChip}
+                <span>下次观察 ${timeShort(s.state.next_due)}${s.state.next_due ? "（" + soonText(s.state.next_due) + "）" : ""}</span>
+                <span>· 基础间隔 ${escapeHTML(s.state.rhythm_minutes ?? data.config.interval_minutes)} 分钟</span>
+              </div>
+            </div>
+          </div>
+
+          ${(speakAt || s.state.speak_wish) ? `<div class="stage-whispers">
+            ${speakAt ? `<div class="stage-whisper"><span class="whisper-tag">约定开口</span><span>她自己约定的开口时间 ${timeShort(speakAt)} · ${soonText(speakAt)}${s.state.next_speak_reason ? " · " + escapeHTML(clipText(s.state.next_speak_reason, 56)) : ""}</span></div>` : ""}
+            ${s.state.speak_wish ? `<div class="stage-whisper is-wish"><span class="whisper-tag">心里存话</span><span>${escapeHTML(clipText(s.state.speak_wish, 74))}（${agoText(s.state.speak_wish_at)}记下${s.state.speak_wish_kept ? `，搁置 ${s.state.speak_wish_kept} 轮` : ""}）</span></div>` : ""}
+          </div>` : ""}
+
+          <div class="actions">
+            <button id="stage-run-now" class="btn-rose" type="button" ${(!data.enabled || s.running || pausedUntil) ? "disabled" : ""}>此刻请她判断</button>
+            <button id="stage-open-plans" class="btn-dark-ghost" type="button">打开计划簿</button>
+            <button id="stage-open-works" class="btn-dark-ghost" type="button">进入画廊</button>
+          </div>
+        </div>
+
+        <div class="stage-telemetry">
+          <div class="telemetry-head">
+            <span>${s.running ? "LIVE ACTIVITY · 正在进行" : "LAST DISPATCH · 最近一轮"}</span>
+            <span>${escapeHTML(labels[turn.action] || turn.action || "静候")}</span>
+          </div>
+          <div class="telemetry-task">
+            ${escapeHTML(s.running
+              ? (progress.detail || "正在组织本轮自主思考与行动…")
+              : (turn.summary || turn.task || s.state.future_task || "当前没有固定任务，她会在合适时机自然想起你。"))}
+          </div>
+          <div class="telemetry-foot">
+            <span style="font-size:12px;color:var(--obsidian-muted)">${s.state.future_task ? "临时计划：" + escapeHTML(clipText(s.state.future_task, 38)) : "状态：自然陪伴节奏"}</span>
+            <button id="stage-open-activity" class="btn-small btn-dark-ghost" type="button">查看手记 →</button>
+          </div>
+        </div>
+      </div>
+    </section>`;
+
+  $("stage-run-now").onclick = () => perform({ umo: s.umo, action: "now" });
+  $("stage-open-plans").onclick = () => tab("plans");
+  $("stage-open-works").onclick = () => tab("works");
+  $("stage-open-activity").onclick = () => tab("activity");
+}
+
+function renderMetrics(list) {
   const projects = list.flatMap(item => item.state.projects || []);
   const pending = list.reduce((count, item) => count + (item.state.outbox || []).filter(entry => entry.status === "pending").length, 0);
   const active = list.filter(item => item.running).length;
   const speakList = list.filter(item => item.state.next_speak_at);
   const speakAt = speakList.map(item => item.state.next_speak_at).sort((a, b) => a - b)[0] || 0;
   const cards = [
-    ["people", "accent", "陪伴对象", list.length, "settings"],
-    ["pulse", active ? "ok" : "", "正在行动", active, "activity"],
+    ["people", "accent", "陪伴对象", list.length, "settings", ""],
+    ["pulse", active ? "ok" : "", "正在行动", active, "activity", ""],
     ["clock", speakList.length ? "accent" : "", "主动开口计划", speakList.length, "plans", speakAt ? soonText(speakAt) : "暂无安排"],
-    ["folder", "accent", "进行中项目", projects.filter(item => item.status === "active").length, "plans"],
-    ["outbox", pending ? "warn" : "", "待分享作品", pending, "works"],
+    ["folder", "accent", "进行中项目", projects.filter(item => item.status === "active").length, "plans", ""],
+    ["outbox", pending ? "gold" : "", "待分享作品", pending, "works", ""],
   ];
   if (!changed("metrics", cards)) return;
   $("metrics").innerHTML = cards.map(([icon, tone, label, value, jump, help]) =>
-    `<button type="button" class="stat" data-tone="${tone}" data-jump="${jump}"><span class="stat-top"><span class="stat-icon">${metricIcon(icon)}</span><span aria-hidden="true" class="stat-arrow">↗</span></span><b>${value}</b><span class="stat-label">${label}</span>${help ? `<small>${escapeHTML(help)}</small>` : ""}</button>`
+    `<div class="stat" data-tone="${tone}" data-jump="${jump}" role="button" tabindex="0" title="前往${escapeHTML(TAB_LABELS[jump] || label)}">
+      <span class="stat-icon">${metricIcon(icon)}</span>
+      <div class="stat-body"><b>${value}</b><span class="stat-label">${label}</span>${help ? `<small>${escapeHTML(help)}</small>` : ""}</div>
+    </div>`
   ).join("");
+  $("metrics").querySelectorAll("[data-jump]").forEach(card => {
+    const go = () => tab(card.dataset.jump);
+    card.onclick = go;
+    card.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } };
+  });
 }
 
 function renderSessions(list) {
-  if (!changed("sessions", [data.enabled, list.map(item => [item.umo, item.running, item.state.next_due, item.state.next_speak_at, item.state.next_speak_reason, item.state.speak_wish, item.state.speak_wish_at, item.state.speak_wish_kept, item.state.future_task, item.state.last_error, item.state.pause_until, item.state.last_turn?.status])])) return;
+  const current = activeGlobalUmo || list[0]?.umo || "";
+  if (!changed("sessions", [data.enabled, current, list.map(item => [item.umo, item.running, item.state.next_due, item.state.next_speak_at, item.state.next_speak_reason, item.state.speak_wish, item.state.speak_wish_at, item.state.speak_wish_kept, item.state.future_task, item.state.last_error, item.state.pause_until, item.state.last_turn?.status])])) return;
   const unresolved = (data.config.targets || []).length && !list.length;
-  $("sessions").innerHTML = list.map(session => {
+  const host = $("sessions");
+  host.innerHTML = list.map(session => {
+    const label = displayName(session);
+    const avatar = (label || "伴").slice(0, 1);
     const paused = session.state.pause_until > Date.now() / 1000;
-    const status = session.running ? ["行动中", "accent"] : data.enabled && !paused ? ["等待心跳", "ok"] : ["已暂停", ""];
+    const status = session.running ? ["行动中", "accent"] : data.enabled && !paused ? ["等待心跳", "ok"] : ["已暂停", "warn"];
     const next = session.state.next_due ? timeShort(session.state.next_due) : "尚未安排";
     const nextState = soonText(session.state.next_due);
     const speakAt = session.state.next_speak_at;
-    return `<article class="item">
-      <div class="grow">
-        <div class="item-title">${escapeHTML(displayName(session))}<span class="pill ${status[1]}">${status[0]}</span></div>
-        <div class="item-sub mono">${escapeHTML(session.umo)}</div>
-        <div class="item-sub">下次判断 ${next}${nextState ? `（${nextState}）` : ""} · ${escapeHTML(session.state.future_task || "没有固定计划，让想法自然发生")}</div>
-        ${speakAt ? `<div class="item-sub">她自己约定的开口时间 ${timeShort(speakAt)} · ${soonText(speakAt)}${session.state.next_speak_reason ? " · " + escapeHTML(clipText(session.state.next_speak_reason, 32)) : ""}</div>` : ""}
-        ${session.state.speak_wish ? `<div class="item-sub">心里存着想说的话（${agoText(session.state.speak_wish_at)}记下${session.state.speak_wish_kept ? `，已搁置 ${session.state.speak_wish_kept} 轮` : ""}）· ${escapeHTML(clipText(session.state.speak_wish, 40))}</div>` : ""}
-        ${session.state.last_error ? `<div class="item-sub error-text">${escapeHTML(session.state.last_error)}</div>` : ""}
+    const isCurrent = session.umo === current;
+    return `<article class="persona-card ${isCurrent ? "is-current" : ""}" data-focus-umo="${escapeHTML(session.umo)}">
+      <div class="persona-top">
+        <div class="persona-id">
+          <div class="persona-avatar" aria-hidden="true">${escapeHTML(avatar)}</div>
+          <div>
+            <div class="item-title">
+              <span class="persona-name">${escapeHTML(label)}</span>
+              <span class="pill ${status[1]}">${session.running ? '<span class="pulse-dot"></span>' : ""}${status[0]}</span>
+              ${isCurrent ? '<span class="pill dark">当前焦点</span>' : ""}
+            </div>
+            <div class="persona-umo">${escapeHTML(session.umo)}</div>
+          </div>
+        </div>
+        <div class="actions">
+          <button class="btn-small btn-primary" data-action="now" data-umo="${escapeHTML(session.umo)}" ${(!data.enabled || session.running || paused) ? "disabled" : ""} type="button">立即判断</button>
+          <button class="btn-small" data-action="stop" data-umo="${escapeHTML(session.umo)}" type="button">结束本轮</button>
+          <button class="btn-small" data-open-plan="${escapeHTML(session.umo)}" type="button">计划</button>
+        </div>
       </div>
-      <div class="actions">
-        <button class="btn-small" data-action="now" data-umo="${escapeHTML(session.umo)}" ${(!data.enabled || session.running || paused) ? "disabled" : ""} type="button">立即判断</button>
-        <button class="btn-small" data-action="stop" data-umo="${escapeHTML(session.umo)}" type="button">结束本轮</button>
-        <button class="btn-small" data-open-plan="${escapeHTML(session.umo)}" type="button">计划</button>
-      </div>
+      <div class="item-sub">下次判断 ${next}${nextState ? `（${nextState}）` : ""} · ${escapeHTML(session.state.future_task ? clipText(session.state.future_task, 68) : "没有固定计划，让想法自然发生")}</div>
+      ${speakAt ? `<div class="persona-note">她自己约定的开口时间 ${timeShort(speakAt)} · ${soonText(speakAt)}${session.state.next_speak_reason ? " · " + escapeHTML(clipText(session.state.next_speak_reason, 32)) : ""}</div>` : ""}
+      ${session.state.speak_wish ? `<div class="persona-note is-wish">心里存着想说的话（${agoText(session.state.speak_wish_at)}记下${session.state.speak_wish_kept ? `，已搁置 ${session.state.speak_wish_kept} 轮` : ""}）· ${escapeHTML(clipText(session.state.speak_wish, 64))}</div>` : ""}
+      ${session.state.last_error ? `<div class="hint" data-tone="bad">${escapeHTML(session.state.last_error)}</div>` : ""}
     </article>`;
-  }).join("") || `<div class="empty">${unresolved ? "对象平台尚未识别，请在设置中选择 QQ 平台实例。" : "在设置中填入对象 QQ 号，保存后自动持续运行。"}</div>`;
-}
+  }).join("") || `<div class="empty">${unresolved ? "对象平台尚未识别，请在设定中选择 QQ 平台实例。" : "在设定中填入对象 QQ 号，保存后自动持续运行。"}</div>`;
 
-function fillTargets(list) {
-  const signature = list.map(item => [item.umo, displayName(item)]);
-  if (!changed("targets", signature)) return;
-  ["overview-target", "plans-target", "works-target", "activity-target"].forEach(id => {
-    const select = $(id);
-    if (!select) return;
-    const selected = select.value;
-    select.innerHTML = list.map(item => `<option value="${escapeHTML(item.umo)}">${escapeHTML(displayName(item))}</option>`).join("");
-    if (list.some(item => item.umo === selected)) select.value = selected;
-    select.dataset.previous = select.value;
+  host.querySelectorAll("[data-focus-umo]").forEach(card => {
+    card.onclick = e => {
+      if (e.target.closest("button")) return;
+      selectGlobalTarget(card.dataset.focusUmo);
+    };
   });
 }
 
 function renderUsage() {
   const session = selectedSession("overview-target");
   const host = $("usage");
-  if (!session) { host.innerHTML = '<p class="empty">先添加一个陪伴对象。</p>'; return; }
+  const morningSlot = $("morning-card-slot");
+  if (!session) {
+    if (morningSlot) morningSlot.innerHTML = "";
+    host.innerHTML = '<p class="empty">先添加一个陪伴对象。</p>';
+    return;
+  }
   const usage = session.state.usage || {};
   const config = data.config;
   const pause = session.state.pause_until > Date.now() / 1000;
@@ -196,23 +377,55 @@ function renderUsage() {
   const alerts = (session.state.security_alerts || []).filter(text => String(text || "").trim());
   const signature = [session.umo, usage, pool, morning, alerts, session.state.pause_until, session.state.pause_mode, session.state.available_tool_names, session.state.available_skill_names, config.daily_check_limit, config.daily_round_limit, config.daily_tool_limit, config.daily_message_limit, config.split_night_budget, config.night_window_start_hour, config.night_window_end_hour, config.night_budget_percent, config.morning_report_enabled, config.morning_report_hour, config.proactive_segmented_reply, config.proactive_segment_chars, config.proactive_segment_interval_ms];
   if (!changed("usage", signature)) return;
+
+  if (morningSlot) {
+    morningSlot.innerHTML = morning.text ? `
+      <article class="morning-postcard">
+        <div class="postcard-stamp">
+          <span>MORNING POSTCARD · 晨间来信</span>
+          <span>${escapeHTML(morning.day || "")} ${timeShort(morning.at)}</span>
+        </div>
+        <p class="postcard-body">${escapeHTML(morning.text)}</p>
+      </article>` : "";
+  }
+
+  const pct = (u, l) => l > 0 ? Math.min(100, Math.round((Number(u || 0) / Number(l)) * 100)) : 0;
+  const meters = [
+    ["判断次数", usage.checks || 0, config.daily_check_limit],
+    ["执行回合", usage.rounds || 0, config.daily_round_limit],
+    ["工具调用", usage.tools || 0, config.daily_tool_limit],
+    ["发送尝试", usage.messages || 0, config.daily_message_limit],
+  ];
+
   host.innerHTML = `
     <p class="hint">${escapeHTML(usage.day || "今日")} · 判断 ${usage.checks || 0}/${config.daily_check_limit || "∞"} · 执行 ${usage.rounds || 0}/${config.daily_round_limit || "∞"} · 工具 ${usage.tools || 0}/${config.daily_tool_limit || "∞"} · 发送尝试 ${usage.messages || 0}/${config.daily_message_limit || "∞"} · 失败 ${usage.failures || 0}</p>
-    <p>${pause ? `暂停至 ${timeText(session.state.pause_until)}（${session.state.pause_mode === "messages" ? "仅不发消息" : "全部行动"}）` : "正常运行"}</p>
-    <div class="actions">
-      <button data-pause="all" type="button">暂停全部 1 小时</button>
-      <button data-pause="messages" type="button">仅免打扰 1 小时</button>
-      <button data-pause="custom" type="button">自定义</button>
-      <button data-pause="resume" type="button">恢复运行</button>
+    <div class="quota-grid">
+      ${meters.map(([name, used, limit]) => `
+        <div class="quota-tile">
+          <div class="quota-row"><span>${name}</span><strong>${used}/${limit || "∞"}</strong></div>
+          <div class="quota-track"><div class="quota-fill" style="width:${pct(used, limit)}%"></div></div>
+        </div>`).join("")}
+    </div>
+    <div class="pause-strip">
+      <div class="row wrap">
+        <span class="pill ${pause ? "warn" : "ok"}">${pause ? (session.state.pause_mode === "messages" ? "仅免打扰" : "全部暂停") : "正常运行"}</span>
+        <span class="hint">${pause ? `暂停至 ${timeText(session.state.pause_until)}` : "当前允许自主陪伴与开口"}</span>
+      </div>
+      <div class="actions">
+        <button class="btn-small" data-pause="all" type="button">暂停全部 1 小时</button>
+        <button class="btn-small" data-pause="messages" type="button">仅免打扰 1 小时</button>
+        <button class="btn-small" data-pause="custom" type="button">自定义</button>
+        <button class="btn-small btn-primary" data-pause="resume" type="button">恢复运行</button>
+      </div>
     </div>
     <div class="kv">
-      <div class="kv-item"><span class="hint">额度池</span><b>${poolLine}</b></div>
-      <div class="kv-item"><span class="hint">晨间记录</span><b>${morningLine}</b></div>
-      <div class="kv-item"><span class="hint">发送方式</span><b>${segmentLine}</b></div>
+      <div class="kv-item"><span class="hint">额度池</span><b>${escapeHTML(poolLine)}</b></div>
+      <div class="kv-item"><span class="hint">晨间记录</span><b>${escapeHTML(morningLine)}</b></div>
+      <div class="kv-item wide"><span class="hint">发送方式</span><b>${escapeHTML(segmentLine)}</b></div>
     </div>
     ${morning.text ? `<details class="work"><summary><span class="work-kind">晨间</span><span class="work-title">${escapeHTML(morning.day || "")} 早上讲过的那段话</span><span class="work-meta">${String(morning.text).length} 字</span></summary><div class="work-detail"><pre class="text-preview">${escapeHTML(morning.text)}</pre></div></details>` : ""}
-    ${alerts.length ? `<div class="callout"><p class="hint">读到可疑内容，原文只留了摘要：</p>${alerts.slice(-3).map(text => `<p class="hint">${escapeHTML(clipText(String(text), 90))}</p>`).join("")}</div>` : ""}
-    <details class="work"><summary><span class="work-kind">本轮</span><span class="work-title">可用工具与技能</span></summary><div class="work-detail"><div class="stack"><p class="hint">工具：${escapeHTML((session.state.available_tool_names || []).join("、") || "尚无记录")}</p><p class="hint">技能：${escapeHTML((session.state.available_skill_names || []).join("、") || "尚无记录")}</p></div></div></details>
+    ${alerts.length ? `<div class="persona-note is-wish"><p class="hint">读到可疑内容，原文只留了摘要：</p>${alerts.slice(-3).map(text => `<p class="hint">${escapeHTML(clipText(String(text), 90))}</p>`).join("")}</div>` : ""}
+    <details class="work"><summary><span class="work-kind">本轮</span><span class="work-title">可用工具与技能</span><span class="work-meta">${(session.state.available_tool_names || []).length} 工具 · ${(session.state.available_skill_names || []).length} 技能</span></summary><div class="work-detail"><div class="stack tight"><p class="hint">工具：${escapeHTML((session.state.available_tool_names || []).join("、") || "尚无记录")}</p><p class="hint">技能：${escapeHTML((session.state.available_skill_names || []).join("、") || "尚无记录")}</p></div></div></details>
   `;
   host.querySelectorAll("[data-pause]").forEach(button => {
     button.onclick = async () => {
@@ -235,44 +448,63 @@ function renderActivity() {
   const session = selectedSession("activity-target");
   const host = $("activity-content");
   if (!session) { host.innerHTML = '<div class="empty">先添加一个陪伴对象。</div>'; return; }
-  const signature = [session.umo, session.state.events, session.state.journal, session.state.last_turn, session.state.evidence, session.state.stalls, session.state.comfyui_observation, session.state.progress, session.state.template_mcp_status, session.state.memory_status];
+  const signature = [session.umo, activityFilter, session.state.events, session.state.journal, session.state.last_turn, session.state.evidence, session.state.stalls, session.state.comfyui_observation, session.state.progress, session.state.template_mcp_status, session.state.memory_status];
   if (!changed("activity", signature)) return;
+
   const events = session.state.events || [];
-  const journal = [...(session.state.journal || [])].reverse().slice(0, 40);
+  const allJournal = [...(session.state.journal || [])].reverse().slice(0, 40);
+  const journal = allJournal.filter(item => {
+    const act = String(item.action || "");
+    if (activityFilter === "speak") return /^(speak|wish)_|chat|dispatched/.test(act);
+    if (activityFilter === "work") return /create|tool|work_saved/.test(act);
+    if (activityFilter === "silent") return /silent|deferred|blocked|failed/.test(act);
+    return true;
+  });
   const turn = session.state.last_turn || {};
   const progress = session.state.progress || {};
   const phases = { preparing: "准备会话", checking: "检查条件", deciding: "选择行动", executing: "执行任务", tool: "调用工具", sending: "提交消息", idle: "等待下一轮" };
-  const fields = { trigger: "触发", action: "选择", task: "目标", reason: "依据", summary: "摘要", blocked_reason: "受阻", no_message_reason: "未发消息", error: "错误", verification: "核验" };
-  fields.project_update_warning = "项目更新提示";
-  fields.continuation_status = "续行安排";
+  const fields = { trigger: "触发", action: "选择", task: "目标", reason: "依据", summary: "摘要", blocked_reason: "受阻", no_message_reason: "未发消息", error: "错误", verification: "核验", project_update_warning: "项目更新提示", continuation_status: "续行安排" };
   const verificationLabels = { verified: "已核实", unverified: "未核实", unexecuted: "未执行", observed: "已观察", failed: "失败" };
+  const filterTabs = [["all", `全部 ${allJournal.length}`], ["speak", "开口与念头"], ["work", "创作与工具"], ["silent", "沉默与异常"]];
+
   host.innerHTML = `
-    <section class="panel">
-      <div class="panel-head">
-        <div><h2>最近一轮</h2><p class="hint">${session.running ? "正在行动 · " + escapeHTML(phases[progress.phase] || "启动中") + (progress.detail ? " · " + escapeHTML(progress.detail) : "") : "等待下一轮"}${progress.run_id ? " · 运行 " + escapeHTML(progress.run_id) : ""}</p></div>
-        <span class="pill ${turn.status === "completed" ? "ok" : turn.status === "failed" ? "bad" : ""}">${escapeHTML(turn.status === "completed" ? (turn.continuation_scheduled ? "本轮结束 · 已安排续行" : turn.manual_task_pending ? "本轮结束 · 任务保留" : "本轮结束") : (labels[turn.status] || turn.status || "暂无"))}</span>
-      </div>
-      <div class="panel-body stack">
-        <div class="kv">
-          ${Object.entries(fields).filter(([key]) => turn[key] !== undefined && turn[key] !== "").map(([key, label]) => `<div class="kv-item ${["reason", "summary", "error", "blocked_reason"].includes(key) ? "wide" : ""}"><span class="hint">${label}</span><b>${escapeHTML(key === "verification" ? (verificationLabels[turn[key]] || turn[key]) : (labels[turn[key]] || turn[key]))}</b></div>`).join("") || '<p class="hint">还没有完成过一轮判断。</p>'}
+    <section class="turn-spotlight">
+      <div class="rhythm-top">
+        <div>
+          <span class="stage-eyebrow">LATEST TURN · 最近一轮实况</span>
+          <h3>${session.running ? "正在行动 · " + escapeHTML(phases[progress.phase] || "启动中") : "最近一轮决策摘要"}</h3>
+          <p class="hint">${session.running && progress.detail ? escapeHTML(progress.detail) : "完整记录本轮触发原因、选择方向与核验结果"}${progress.run_id ? " · 运行 " + escapeHTML(progress.run_id) : ""}</p>
         </div>
-        ${turn.verification_reason ? `<p class="hint">${escapeHTML(turn.verification_reason)}</p>` : ""}
-        ${turn.execution_contract ? `<details class="work"><summary><span class="work-kind">契约</span><span class="work-title">本轮执行步骤</span><span class="work-meta">${(turn.execution_contract.steps || []).length} 步</span></summary><div class="work-detail"><div class="stack">${(turn.execution_contract.steps || []).map(step => `<p class="hint">${escapeHTML(step.goal)} · 工具 ${escapeHTML((step.tools || []).join("、") || "无")} · ${escapeHTML(step.criterion || step.accept || "")}</p>`).join("")}</div></div></details>` : ""}
+        <span class="pill ${turn.status === "completed" ? "ok" : turn.status === "failed" ? "bad" : "dark"}">${escapeHTML(turn.status === "completed" ? (turn.continuation_scheduled ? "本轮结束 · 已安排续行" : turn.manual_task_pending ? "本轮结束 · 任务保留" : "本轮结束") : (labels[turn.status] || turn.status || "暂无"))}</span>
       </div>
+      <div class="kv">
+        ${Object.entries(fields).filter(([key]) => turn[key] !== undefined && turn[key] !== "").map(([key, label]) => `<div class="kv-item ${["reason", "summary", "error", "blocked_reason"].includes(key) ? "wide" : ""}"><span class="hint">${label}</span><b>${escapeHTML(key === "verification" ? (verificationLabels[turn[key]] || turn[key]) : (labels[turn[key]] || turn[key]))}</b></div>`).join("") || '<p class="hint">还没有完成过一轮判断。</p>'}
+      </div>
+      ${turn.verification_reason ? `<p class="hint" style="color:var(--obsidian-muted)">${escapeHTML(turn.verification_reason)}</p>` : ""}
+      ${turn.execution_contract ? `<details class="work"><summary><span class="work-kind">契约</span><span class="work-title">本轮执行步骤</span><span class="work-meta">${(turn.execution_contract.steps || []).length} 步</span></summary><div class="work-detail"><div class="stack tight">${(turn.execution_contract.steps || []).map(step => `<p class="hint">${escapeHTML(step.goal)} · 工具 ${escapeHTML((step.tools || []).join("、") || "无")} · ${escapeHTML(step.criterion || step.accept || "")}</p>`).join("")}</div></div></details>` : ""}
     </section>
 
     ${events.length ? `<section class="panel"><div class="panel-head"><div><h2>待处理事件</h2></div></div><div class="list">${events.map(item => `<div class="item"><div class="grow"><div class="item-sub">${escapeHTML(item.source)}</div><div>${escapeHTML(item.text)}</div></div></div>`).join("")}</div></section>` : ""}
 
     <section class="panel">
-      <div class="panel-head"><div><h2>行动记录</h2><p class="hint">最近 ${journal.length} 条决策与结果。</p></div></div>
-      <div class="list">
-        ${journal.map(item => `<div class="item"><div class="grow"><div class="item-title"><span class="pill ${/^(speak|wish)_/.test(String(item.action || "")) ? "accent" : ""}">${escapeHTML(labels[item.action] || item.action)}</span><span class="hint">${escapeHTML(item.time)}</span></div><pre class="text-preview" style="margin-top:8px;max-height:220px">${escapeHTML(item.summary)}</pre></div></div>`).join("") || '<p class="empty">还没有行动记录。</p>'}
+      <div class="panel-head"><div><h2>行动时间轴</h2><p class="hint">最近 ${journal.length} 条决策与结果，按最新时间置顶。</p></div></div>
+      <div class="activity-filter-bar" role="group" aria-label="按行动类型筛选">
+        ${filterTabs.map(([id, text]) => `<button type="button" class="chip ${activityFilter === id ? "active" : ""}" data-activity-filter="${id}">${text}</button>`).join("")}
       </div>
+      ${journal.length ? `<div class="activity-timeline">
+        ${journal.map(item => {
+          const isSpeak = /^(speak|wish)_/.test(String(item.action || ""));
+          return `<article class="timeline-node ${isSpeak ? "is-highlight" : ""}">
+            <div class="item-title"><span class="pill ${isSpeak ? "accent" : ""}">${escapeHTML(labels[item.action] || item.action)}</span><span class="hint">${escapeHTML(item.time)}</span></div>
+            <pre class="text-preview">${escapeHTML(item.summary)}</pre>
+          </article>`;
+        }).join("")}
+      </div>` : '<div class="panel-body"><p class="empty">当前筛选下还没有行动记录。</p></div>'}
     </section>
 
     <details class="panel">
       <summary><span>事实凭据与重复失败</span><span class="hint">${(session.state.evidence || []).length} 条凭据 · ${Object.keys(session.state.stalls || {}).length} 项暂缓</span></summary>
-      <div class="panel-body stack">
+      <div class="panel-body stack tight">
         ${(session.state.evidence || []).slice(-10).reverse().map(item => `<p class="hint">${timeText(item.at)} · ${escapeHTML(item.source)} · ${escapeHTML(item.text)}</p>`).join("") || '<p class="hint">暂无凭据。</p>'}
         ${Object.entries(session.state.stalls || {}).map(([key, item]) => `<p class="hint">${escapeHTML(key.split(":")[0])} · 同一失败 ${item.count} 次 · ${escapeHTML(item.reason)}${item.until > Date.now() / 1000 ? " · 暂缓至 " + timeText(item.until) : ""}</p>`).join("")}
         ${session.state.comfyui_observation ? `<p class="hint">ComfyUI ${timeText(session.state.comfyui_observation.checked_at)} · ${escapeHTML(session.state.comfyui_observation.url)} · ${escapeHTML(session.state.comfyui_observation.detail)}</p>` : ""}
@@ -281,6 +513,14 @@ function renderActivity() {
       </div>
     </details>
   `;
+
+  host.querySelectorAll("[data-activity-filter]").forEach(button => {
+    button.onclick = () => {
+      activityFilter = button.dataset.activityFilter;
+      rendered.activity = "";
+      renderActivity();
+    };
+  });
 }
 
 const groups = [
@@ -297,6 +537,7 @@ const groups = [
   ["高级 · 发送守卫",["state_claim_guard","tool_work_message","delivery_tools","action_memory_write","pending_message_ttl_hours"],"调整发送前怎么检查消息，以及暂时没发出的内容怎么处理。"],
   ["高级 · DSH 集成",["dsh_enabled","dsh_command","dsh_home","dsh_working_dir","dsh_timeout","dsh_snapshot_before_task","dsh_snapshot_keep","dsh_max_result_chars","dsh_max_concurrency","dsh_api_key","dsh_base_url"],"只在需要连接本机 DSH 时配置；不使用就保持关闭。"],
 ];
+
 const names = {
   enabled: "持续运行", targets: "对象 QQ 号", platform_id: "QQ 平台实例",
   companion_integration: "可选适配我会永远陪着你", livingmemory_integration: "适配 LivingMemory",
@@ -347,42 +588,86 @@ const names = {
   dsh_snapshot_before_task: "接任务前留快照",
   dsh_snapshot_keep: "保留几份快照",
 };
+
+function updateSettingsDirtyBar(isDirty) {
+  const bar = $("settings-sticky-bar");
+  const text = $("settings-sticky-status");
+  if (!bar || !text) return;
+  bar.classList.toggle("is-dirty", Boolean(isDirty));
+  text.textContent = isDirty ? "有未保存的参数修改，点击右侧立即生效" : "所有设定已同步，保存后无需重启";
+}
+
+function applySettingsSearch(form, rawQuery) {
+  settingsSearchQuery = rawQuery || "";
+  const query = settingsSearchQuery.trim().toLocaleLowerCase();
+  const advanced = form.querySelector(".settings-advanced");
+  const groupsEls = [...form.querySelectorAll(".settings-group")];
+  let matchedFields = 0;
+  let matchedGroups = 0;
+
+  groupsEls.forEach(group => {
+    const controls = [...group.querySelectorAll(".field, .check")];
+    let groupHit = false;
+    controls.forEach(ctrl => {
+      const hay = (ctrl.dataset.searchText || "").toLocaleLowerCase();
+      const visible = !query || hay.includes(query);
+      ctrl.classList.toggle("is-search-hidden", !visible);
+      if (visible) { groupHit = true; matchedFields += 1; }
+    });
+    const groupTitle = (group.dataset.groupTitle || "").toLocaleLowerCase();
+    if (query && groupTitle.includes(query)) {
+      controls.forEach(ctrl => ctrl.classList.remove("is-search-hidden"));
+      groupHit = true;
+      matchedFields += controls.length;
+    }
+    group.classList.toggle("is-search-hidden", Boolean(query) && !groupHit);
+    if (groupHit) matchedGroups += 1;
+    if (query && groupHit) group.open = true;
+  });
+
+  if (query && advanced) advanced.open = true;
+  const counter = $("settings-search-count");
+  if (counter) counter.textContent = query ? `命中 ${matchedGroups} 组 · ${matchedFields} 项` : "";
+}
+
 function fieldHTML(key, options = {}) {
   const spec = data.schema[key];
-  const title = options.title || names[key] || spec.description.split(/[（(]/)[0];
+  if (!spec) return "";
+  const title = options.title || names[key] || String(spec.description || key).split(/[（(]/)[0];
+  const description = options.description || spec.description || "";
+  const searchData = escapeHTML(`${title} ${key} ${description}`);
   if (key === "dsh_api_key") {
-    return `<label class="field"><span>${escapeHTML(title)}</span><input data-config="${key}" type="password" autocomplete="new-password" maxlength="10000" spellcheck="false"><span class="hint">仅填写新密钥；留空保持不变。</span></label>`;
+    return `<label class="field" data-search-text="${searchData}"><span>${escapeHTML(title)}</span><input data-config="${key}" type="password" autocomplete="new-password" maxlength="10000" spellcheck="false" placeholder="留空保持不变"><span class="hint">仅填写新密钥；留空保持不变。</span></label>`;
   }
   const value = data.config[key];
-  const description = options.description || spec.description;
-  const hint = description === title ? "" : `<span class="hint">${escapeHTML(description)}</span>`;
+  const hint = description === title || !description ? "" : `<span class="hint">${escapeHTML(description)}</span>`;
   if (spec.type === "bool") {
-    return `<label class="check"><input type="checkbox" data-config="${key}" ${value ? "checked" : ""}><span>${escapeHTML(title)}</span>${hint}</label>`;
+    return `<label class="check" data-search-text="${searchData}"><input type="checkbox" data-config="${key}" ${value ? "checked" : ""}><span><strong>${escapeHTML(title)}</strong>${hint}</span></label>`;
   }
   let input;
   if (key === "platform_id") {
-    const platforms = options.platforms;
+    const platforms = options.platforms || [];
     input = `<select data-config="${key}"><option value="">${platforms.length === 1 ? "自动使用唯一的 QQ 平台" : "自动识别（仅有一个 QQ 平台时有效）"}</option>${platforms.map(item => `<option value="${escapeHTML(item.id)}" ${value === item.id ? "selected" : ""}>${escapeHTML(item.id)}</option>`).join("")}${value && !platforms.some(item => item.id === value) ? `<option selected value="${escapeHTML(value)}">${escapeHTML(value)}（当前不可用于 QQ 号）</option>` : ""}</select>`;
   } else if (spec.type === "list" || spec.type === "text") {
     input = `<textarea data-config="${key}" ${spec.type === "text" ? 'maxlength="10000"' : ""} ${key === "targets" ? 'rows="2" spellcheck="false" placeholder="例如：123456789"' : ""}>${escapeHTML(Array.isArray(value) ? value.join("\n") : value)}</textarea>`;
   } else {
     input = `<input data-config="${key}" type="${spec.type === "int" ? "number" : "text"}" ${spec.type === "int" ? 'min="0" max="100000"' : ""} value="${escapeHTML(value)}">`;
   }
-  return `<label class="field${["list", "text"].includes(spec.type) ? " wide" : ""}"><span>${escapeHTML(title)}</span>${input}${hint}</label>`;
+  return `<label class="field${["list", "text"].includes(spec.type) ? " wide" : ""}" data-search-text="${searchData}"><span>${escapeHTML(title)}</span>${input}${hint}</label>`;
 }
 
 function renderSettings() {
   const host = $("config-fields");
+  if (!host || !data?.schema) return;
   const opened = new Set([...host.querySelectorAll("details[data-settings-section][open]")].map(section => section.dataset.settingsSection));
   const [[title, basicKeys, lead], ...advancedGroups] = groups;
-  // Match the adapter name used by the backend to resolve bare QQ numbers.
-  const platforms = data.platforms.filter(item => item.name === "aiocqhttp");
+  const platforms = (data.platforms || []).filter(item => item.name === "aiocqhttp");
   const platform = data.config.platform_id;
   const unavailable = Boolean(platform && !platforms.some(item => item.id === platform));
   const showPlatform = platforms.length > 1 || (platforms.length === 1 && unavailable);
   const targetCount = (data.config.targets || []).length;
-  const [targets, platformId, enabled] = basicKeys;
-  const platformField = data.schema[platformId] ? fieldHTML(platformId, {
+  const [targetsKey, platformIdKey, enabledKey] = basicKeys;
+  const platformField = data.schema[platformIdKey] ? fieldHTML(platformIdKey, {
     title: showPlatform ? "02 · 选择 QQ 平台" : "QQ 平台实例",
     description: "选择由哪个 QQ 机器人发送陪伴消息。填完整私聊会话 ID 时，不需要选。",
     platforms,
@@ -392,86 +677,159 @@ function renderSettings() {
     : showPlatform
       ? unavailable ? "上次选择的 QQ 平台当前不可用，请改选。" : "检测到多个 QQ 平台。使用 QQ 号时，请选择一个。"
       : platform ? `QQ 平台：${platform}` : `将自动使用 QQ 平台：${platforms[0].id}`;
-  const advanced = advancedGroups.map(([groupTitle, keys, description]) => {
-    const present = keys.filter(key => data.schema[key]);
-    if (!present.length) return "";
-    return `<details class="panel settings-group" data-settings-section="${keys[0]}"${opened.has(keys[0]) ? " open" : ""}>
-      <summary><span class="settings-summary"><strong>${escapeHTML(groupTitle)}</strong><span class="hint">${escapeHTML(description)}</span></span><span class="pill">${present.length} 项</span></summary>
-      <div class="field-grid">${present.map(key => fieldHTML(key)).join("")}</div>
-    </details>`;
-  }).join("");
+
+  const visibleAdvanced = advancedGroups
+    .map(([groupTitle, keys, description]) => [groupTitle, keys.filter(key => data.schema[key]), description])
+    .filter(([, present]) => present.length > 0);
+
   host.innerHTML = `
-    <section class="panel settings-setup" aria-labelledby="settings-setup-title">
-      <div class="settings-setup-head">
-        <div><h3 id="settings-setup-title">${escapeHTML(title)}</h3><p class="hint">${escapeHTML(lead)}</p></div>
-        <span class="pill">${targetCount ? `已保存 ${targetCount} 个对象` : "尚未添加对象"}</span>
-      </div>
-      <div class="settings-setup-fields">
-        ${data.schema[targets] ? fieldHTML(targets, { title: "01 · 添加对象 QQ 号", description: "每行填一个 QQ 号；也支持填写完整私聊会话 ID。" }) : ""}
-        ${showPlatform ? platformField : ""}
-        <p class="settings-platform-note hint">${escapeHTML(platformNote)}</p>
-        <details class="panel settings-runtime" data-settings-section="runtime"${opened.has("runtime") ? " open" : ""}>
-          <summary>运行开关${!showPlatform && platformField ? "与平台选项" : ""}</summary>
-          <div class="field-grid">
-            ${data.schema[enabled] ? fieldHTML(enabled, { description: "开启后会自动安排陪伴；关闭后保留对象，但暂停运行。" }) : ""}
-            ${showPlatform ? "" : platformField}
+    <div class="settings-toolbar">
+      <input id="settings-search" class="settings-search-input" type="search" value="${escapeHTML(settingsSearchQuery)}" placeholder="搜索任意配置项、英文键名或说明（如 夜间 / 预算 / 分段 / ComfyUI）" aria-label="搜索配置项">
+      <span id="settings-search-count" class="hint" aria-live="polite"></span>
+      <button id="settings-expand-all" class="btn-small" type="button">全部展开</button>
+      <button id="settings-collapse-all" class="btn-small" type="button">全部收起</button>
+    </div>
+
+    <div class="settings-layout">
+      <aside class="settings-nav" aria-label="配置分组导航">
+        <span class="settings-nav-label">配置目录</span>
+        <button type="button" class="settings-nav-item active" data-nav-target="settings-sec-setup"><span>${escapeHTML(title)}</span><span class="nav-count">基础</span></button>
+        ${visibleAdvanced.map(([groupTitle, present]) => `<button type="button" class="settings-nav-item" data-nav-target="settings-grp-${escapeHTML(present[0])}"><span>${escapeHTML(groupTitle)}</span><span class="nav-count">${present.length}</span></button>`).join("")}
+      </aside>
+
+      <div class="settings-main">
+        <section class="panel settings-setup" id="settings-sec-setup">
+          <div class="settings-setup-head">
+            <div>
+              <h3>${escapeHTML(title)}</h3>
+              <p class="hint">${escapeHTML(lead)}</p>
+            </div>
+            <span class="pill ${targetCount ? "accent" : "dark"}">${targetCount ? `已保存 ${targetCount} 个对象` : "尚未添加对象"}</span>
+          </div>
+          <div class="settings-setup-fields">
+            <div class="settings-targets">${data.schema[targetsKey] ? fieldHTML(targetsKey, {
+              title: "01 · 添加对象 QQ 号",
+              description: "每行填一个 QQ 号；也可以直接填完整私聊会话 ID。",
+            }) : ""}</div>
+            ${showPlatform ? platformField : ""}
+            <p class="hint">${escapeHTML(platformNote)}${data.config.enabled === false ? " · 自主陪伴已关闭" : ""}</p>
+            <details class="panel settings-runtime">
+              <summary><span>运行开关与平台选项</span></summary>
+              <div class="panel-body stack">${data.schema[enabledKey] ? fieldHTML(enabledKey) : ""}${showPlatform ? "" : platformField}</div>
+            </details>
+          </div>
+          <div class="settings-save-row">
+            <span class="hint">修改后立即生效，无需重启 AstrBot。</span>
+            <button id="save-settings" class="btn-primary" data-settings-save type="submit">保存设置</button>
+          </div>
+        </section>
+
+        <details class="panel settings-advanced">
+          <summary><span class="settings-summary"><strong>更多设置</strong><span class="hint">全部 ${visibleAdvanced.length} 组参数均已有推荐默认值；点左侧目录或搜索直达。</span></span><span class="pill">${visibleAdvanced.length} 组</span></summary>
+          <div class="settings-advanced-body">
+            ${visibleAdvanced.map(([groupTitle, present, description]) => `
+              <details class="panel settings-group" id="settings-grp-${escapeHTML(present[0])}" data-settings-section="${escapeHTML(present[0])}" data-group-title="${escapeHTML(groupTitle)}"${opened.has(present[0]) ? " open" : ""}>
+                <summary><span class="settings-summary"><strong>${escapeHTML(groupTitle)}</strong><span class="hint">${escapeHTML(description)}</span></span><span class="pill">${present.length} 项</span></summary>
+                <div class="panel-body field-grid">${present.map(key => fieldHTML(key)).join("")}</div>
+              </details>`).join("")}
+            <div class="settings-save-row">
+              <span class="hint">折叠中的修改也会一起保存。</span>
+              <button class="btn-primary" data-settings-save type="submit">保存全部设置</button>
+            </div>
           </div>
         </details>
+
+        <div class="settings-sticky-bar" id="settings-sticky-bar">
+          <div class="sticky-status">
+            <span class="sticky-dot" aria-hidden="true"></span>
+            <span id="settings-sticky-status">所有设定已同步，保存后无需重启</span>
+          </div>
+          <button class="btn-rose btn-small" data-settings-save type="submit">保存全部设定</button>
+        </div>
       </div>
-      <div class="settings-save-row">
-        <p class="hint">${data.config.enabled ? "保存后自动生效，无需重启。" : "持续运行已关闭，可在「运行开关」里开启。"}</p>
-        <button class="btn-primary" id="save-settings" type="submit" data-settings-save>保存设置</button>
-      </div>
-    </section>
-    <details class="panel settings-advanced" data-settings-section="advanced"${opened.has("advanced") ? " open" : ""}>
-      <summary><span class="settings-summary"><strong>更多设置</strong><span class="hint">默认值就能用。想调整消息、时间或工具时再展开。</span></span></summary>
-      <div class="settings-advanced-body">
-        ${advanced}
-        <div class="settings-save-row"><p class="hint">保存会一起应用上方的所有改动。</p><button type="submit" data-settings-save>保存设置</button></div>
-      </div>
-    </details>`;
+    </div>
+  `;
+
   loadedForm = true;
-  dirty = false;
+  updateSettingsDirtyBar(dirty);
+
+  const searchInput = $("settings-search");
+  if (searchInput) searchInput.oninput = () => applySettingsSearch(host, searchInput.value);
+  const expandAll = $("settings-expand-all");
+  if (expandAll) expandAll.onclick = () => {
+    const adv = host.querySelector(".settings-advanced");
+    if (adv) adv.open = true;
+    host.querySelectorAll(".settings-group").forEach(el => { el.open = true; });
+  };
+  const collapseAll = $("settings-collapse-all");
+  if (collapseAll) collapseAll.onclick = () => {
+    host.querySelectorAll(".settings-group").forEach(el => { el.open = false; });
+  };
+  host.querySelectorAll("[data-nav-target]").forEach(btn => {
+    btn.onclick = () => {
+      host.querySelectorAll("[data-nav-target]").forEach(item => item.classList.toggle("active", item === btn));
+      const targetId = btn.dataset.navTarget;
+      const el = $(targetId);
+      if (!el) return;
+      if (targetId !== "settings-sec-setup") {
+        const adv = host.querySelector(".settings-advanced");
+        if (adv) adv.open = true;
+        if ("open" in el) el.open = true;
+      }
+      if (typeof el.scrollIntoView === "function") el.scrollIntoView({ behavior: "smooth", block: "start" });
+    };
+  });
+  if (settingsSearchQuery) applySettingsSearch(host, settingsSearchQuery);
 }
 
 function renderView(name) {
   if (!data) return;
   const list = sessions();
-  if (name === "overview") {
-    renderMetrics(list);
-    renderSessions(list);
-    renderUsage();
-  } else if (name === "plans") {
-    const session = selectedSession("plans-target");
-    if (!session) { renderPlans(); return; }
-    const signature = [session.umo, session.state.long_tasks, session.state.future_task, session.state.manual_plan_expires_at, session.state.plan_status, session.state.pending_message,
-      session.state.projects, session.state.rhythm_minutes, session.state.rhythm_reason, session.state.rhythm_updated_at,
-      session.state.rhythm_scope, session.state.rhythm_expires_at, session.state.rhythm_ignored_reason, session.state.rhythm_history,
-      session.state.notes, session.state.activity, session.state.conditions, session.state.condition_observations, session.state.appointments,
-      session.state.cancelled_tasks, session.state.execution_checkpoints, session.state.execution_checkpoint,
-      session.state.rounds, session.state.next_due, session.state.next_speak_at, session.state.next_speak_reason, session.state.speak_ignored_reason, session.state.speak_wish, session.state.speak_wish_at, session.state.speak_wish_kept, session.state.window_end, session.state.companion_status, session.state.next_task, session.state.continuation_status,
-      data.config.max_rounds, data.config.adaptive_frequency, data.config.interval_minutes];
-    if (!plansHasUnsaved() && !$("plans-content").contains(document.activeElement) && changed("plans", signature)) renderPlans();
-  } else if (name === "works") {
-    const session = selectedSession("works-target");
-    if (!session) { renderWorks(); return; }
-    const signature = [session.umo, session.state.work_library, session.state.library_archived, session.state.saved_works, session.state.outbox, session.state.companion_library_status, session.state.companion_status];
-    if (changed("works", signature)) renderWorks();
-  } else if (name === "activity") {
-    renderActivity();
-  } else if (name === "settings") {
-    if (!loadedForm) renderSettings();
-  }
+  if (name === "overview") { renderHeroStage(list); renderMetrics(list); renderSessions(list); renderUsage(); }
+  if (name === "plans" && !planDirty && !activePageDialogs) renderPlans();
+  if (name === "works") renderWorks();
+  if (name === "activity") renderActivity();
+  if (name === "settings" && !dirty) renderSettings();
 }
 
 function render() {
   const list = sessions();
+  fillTargets(list);
+  renderHeroStage(list);
   renderMetrics(list);
   renderSessions(list);
-  fillTargets(list);
   renderView(activeTab);
   renderUsage();
   if (!loadedForm) renderSettings();
+}
+
+async function refresh() {
+  if (busy || refreshing || activePageDialogs) return;
+  refreshing = true;
+  try {
+    data = await api("GET", "snapshot");
+    if (data.ui_revision && data.ui_revision !== "ui-3.0") notice("网页已更新，但后台仍是旧版接口，请重载「我只在乎你」插件后再刷新。", "bad");
+    if (!activePageDialogs) render();
+    const updated = $("updated-at");
+    if (updated) updated.textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN");
+    const running = sessions().some(s => s.running);
+    setStatusPill(
+      data.enabled ? (running ? "正在行动" : "心跳已启用") : "已暂停",
+      data.enabled ? "ok" : ""
+    );
+    const version = $("ui-version");
+    if (version && data.ui_revision) version.textContent = "界面版本 " + data.ui_revision;
+    if (connectionFailed) {
+      notice("连接已恢复，状态已更新。", "ok");
+      connectionFailed = false;
+    }
+  } catch (error) {
+    connectionFailed = true;
+    notice("读取失败：" + error.message + "；当前显示上次成功读取的数据。", "bad");
+    setStatusPill("连接失败", "bad");
+  } finally {
+    refreshing = false;
+  }
 }
 
 async function perform(body) {
@@ -484,7 +842,7 @@ async function perform(body) {
     if (["work_finalize_draft", "work_restore_version"].includes(body.action) && result?.saved !== true) {
       throw new Error("未收到保存确认，请刷新核对作品状态");
     }
-    if (body.action === "companion_sync") previewCache.clear();
+    if (body.action === "companion_sync" && typeof previewCache !== "undefined") previewCache.clear();
     if (["plan", "conditions"].includes(body.action)) planDrafts.delete(body.action);
     if (body.action === "cancel_plan") { planDrafts.delete("plan"); if ($("plan-editor")) $("plan-editor").value = ""; }
     planDirty = planDrafts.size > 0;
@@ -525,40 +883,39 @@ async function perform(body) {
 document.querySelectorAll(".tab").forEach(button => {
   button.onclick = () => tab(button.dataset.tab);
 });
-document.querySelector(".tabs").addEventListener("keydown", event => {
-  const forward = ["ArrowRight", "ArrowDown"].includes(event.key);
-  const backward = ["ArrowLeft", "ArrowUp"].includes(event.key);
-  if (!forward && !backward && !["Home", "End"].includes(event.key)) return;
-  event.preventDefault();
-  const tabs = [...document.querySelectorAll(".tab")];
-  const index = tabs.indexOf(document.activeElement);
-  if (index < 0) return;
-  const next = tabs[event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (forward ? 1 : -1) + tabs.length) % tabs.length];
-  next.focus();
-  tab(next.dataset.tab);
-});
-$("overview").addEventListener("click", event => {
-  const jump = event.target.closest("[data-jump]");
-  if (!jump) return;
-  tab(jump.dataset.jump);
-  const heading = $(jump.dataset.jump).querySelector(".view-head h2");
-  const target = jump.id === "welcome-action" && jump.dataset.jump === "settings"
-    ? $("config-fields").querySelector('[data-config="targets"]') : null;
-  if (target) target.focus();
-  else if (heading) { heading.tabIndex = -1; heading.focus(); }
-});
+
+const tabsNav = document.querySelector(".tabs");
+if (tabsNav) {
+  tabsNav.addEventListener("keydown", event => {
+    const forward = ["ArrowRight", "ArrowDown"].includes(event.key);
+    const backward = ["ArrowLeft", "ArrowUp"].includes(event.key);
+    if (!forward && !backward && !["Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const tabs = [...document.querySelectorAll(".tab")];
+    const index = tabs.indexOf(document.activeElement);
+    if (index < 0) return;
+    const next = tabs[event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (forward ? 1 : -1) + tabs.length) % tabs.length];
+    next.focus();
+    tab(next.dataset.tab);
+  });
+}
+
 $("refresh").onclick = refresh;
-$("notice-close").onclick = () => { $("notice").hidden = true; };
-$("open-settings").onclick = () => tab("settings");
-$("overview-target").onchange = () => { rendered.usage = ""; renderUsage(); };
-$("activity-target").onchange = renderActivity;
-$("diagnose").onclick = async () => {
-  const button = $("diagnose");
+const globalTarget = $("global-target");
+if (globalTarget) globalTarget.onchange = () => selectGlobalTarget(globalTarget.value);
+$("overview-target").onchange = () => selectGlobalTarget($("overview-target").value);
+$("activity-target").onchange = () => selectGlobalTarget($("activity-target").value);
+
+const manageTargets = $("manage-targets");
+if (manageTargets) manageTargets.onclick = () => tab("settings");
+
+$("run-diag").onclick = async () => {
+  const button = $("run-diag");
   button.disabled = true;
   try {
     const report = await api("GET", "diagnostics");
-    $("diagnostics-result").innerHTML = report.targets.map(row => `<div class="stack"><p class="mono">${escapeHTML(row.target)}</p>${row.checks.map(check => `<div class="row wrap"><span class="pill ${{ ok: "ok", waiting: "warn", error: "bad" }[check.status] || ""}">${{ ok: "正常", waiting: "待确认", error: "异常" }[check.status] || escapeHTML(check.status)}</span><span>${escapeHTML(check.name)}</span><span class="hint">${escapeHTML(check.detail)}</span></div>`).join("")}</div>`).join("") || '<p class="hint">请先在设置添加对象。</p>';
-    notice(report.note, "ok");
+    $("diag-out").innerHTML = (report.targets || []).map(row => `<div class="stack tight"><p class="mono">${escapeHTML(row.target || row.umo)}</p>${(row.checks || []).map(check => `<div class="row wrap"><span class="pill ${{ ok: "ok", waiting: "warn", error: "bad" }[check.status] || (check.ok ? "ok" : "warn")}">${{ ok: "正常", waiting: "待确认", error: "异常" }[check.status] || (check.ok ? "正常" : "异常")}</span><span>${escapeHTML(check.name)}</span><span class="hint">${escapeHTML(check.detail)}</span></div>`).join("")}</div>`).join("") || '<p class="hint">请先在设定中添加对象。</p>';
+    notice(report.note || "自检完成。", "ok");
   } catch (error) {
     notice("自检失败：" + error.message, "bad");
   } finally {
@@ -570,72 +927,86 @@ document.addEventListener("click", async event => {
   const button = event.target.closest("button");
   if (!button) return;
   if (button.dataset.openPlan) {
-    if (plansHasUnsaved() && !await pageConfirm("当前有未保存的编辑，切换会丢弃，是否继续？")) return;
+    if (typeof plansHasUnsaved === "function" && plansHasUnsaved() && !await pageConfirm("当前有未保存的编辑，切换会丢弃，是否继续？")) return;
+    syncTargetValue(button.dataset.openPlan);
     tab("plans");
-    $("plans-target").value = button.dataset.openPlan;
-    $("plans-target").dataset.previous = button.dataset.openPlan;
-    renderPlans();
     return;
   }
   if (button.dataset.action) perform({ umo: button.dataset.umo, action: button.dataset.action });
 });
 
-$("config-form").addEventListener("input", () => { dirty = true; });
-$("config-form").addEventListener("invalid", event => {
-  // Native validation cannot focus a field inside a closed disclosure.
-  for (let section = event.target.parentElement; section && section !== event.currentTarget; section = section.parentElement) {
-    if (section.tagName === "DETAILS") section.open = true;
-  }
-}, true);
-$("config-form").onsubmit = async event => {
-  event.preventDefault();
-  if (busy || !data) return;
-  const form = event.currentTarget;
-  const config = {};
-  const fields = form.querySelectorAll("[data-config]");
-  const buttons = form.querySelectorAll("[data-settings-save]");
-  fields.forEach(element => {
-    const key = element.dataset.config, type = data.schema[key].type;
-    if (key === "dsh_api_key") {
-      if (element.value.trim()) config[key] = element.value;
-      element.value = "";
-      return;
-    }
-    config[key] = type === "bool" ? element.checked
-      : type === "int" ? Number(element.value)
-      : type === "list" ? element.value.split(/[\n,，]+/).map(value => value.trim()).filter(Boolean)
-      : element.value;
+const settingsForm = $("config-form");
+if (settingsForm) {
+  settingsForm.addEventListener("input", event => {
+    if (event?.target?.id === "settings-search") return;
+    dirty = true;
+    updateSettingsDirtyBar(true);
   });
-  busy = true;
-  buttons.forEach(button => { button.disabled = true; });
-  fields.forEach(field => { field.disabled = true; });
-  try {
-    await api("POST", "config", config);
-    dirty = false;
-    loadedForm = false;
-    notice("设置已保存，无需重启。", "ok");
-  } catch (error) {
-    notice("保存失败：" + error.message, "bad");
-  } finally {
-    busy = false;
-    await refresh();
-    buttons.forEach(button => { button.disabled = false; });
-    fields.forEach(field => { field.disabled = false; });
-  }
-};
+  settingsForm.addEventListener("invalid", event => {
+    for (let section = event.target.parentElement; section && section !== event.currentTarget; section = section.parentElement) {
+      if (section.tagName === "DETAILS") section.open = true;
+    }
+  }, true);
+  settingsForm.onsubmit = async event => {
+    event.preventDefault();
+    if (busy || !data) return;
+    const form = event.currentTarget;
+    const config = {};
+    const fields = form.querySelectorAll("[data-config]");
+    const buttons = form.querySelectorAll("[data-settings-save]");
+    fields.forEach(element => {
+      const key = element.dataset.config, type = data.schema[key].type;
+      if (key === "dsh_api_key") {
+        if (element.value.trim()) config[key] = element.value;
+        element.value = "";
+        return;
+      }
+      config[key] = type === "bool" ? element.checked
+        : type === "int" ? Number(element.value)
+        : type === "list" ? element.value.split(/[\n,，]+/).map(value => value.trim()).filter(Boolean)
+        : element.value;
+    });
+    busy = true;
+    buttons.forEach(button => { button.disabled = true; });
+    fields.forEach(field => { field.disabled = true; });
+    try {
+      await api("POST", "config", config);
+      dirty = false;
+      loadedForm = false;
+      updateSettingsDirtyBar(false);
+      notice("设置已保存，无需重启。", "ok");
+    } catch (error) {
+      notice("保存失败：" + error.message, "bad");
+    } finally {
+      busy = false;
+      await refresh();
+      buttons.forEach(button => { button.disabled = false; });
+      fields.forEach(field => { field.disabled = false; });
+    }
+  };
+}
 
 window.addEventListener("beforeunload", event => {
-  if (dirty || plansHasUnsaved()) { event.preventDefault(); event.returnValue = ""; }
+  if (dirty || (typeof plansHasUnsaved === "function" && plansHasUnsaved())) { event.preventDefault(); event.returnValue = ""; }
 });
+
+async function waitForBridge(timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!window.AstrBotPluginPage && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  return window.AstrBotPluginPage || null;
+}
 
 (async () => {
   try {
-    bridge = window.AstrBotPluginPage;
+    bridge = await waitForBridge();
     if (!bridge) throw new Error("请从 AstrBot 左侧栏打开本页面");
     await bridge.ready();
     await refresh();
     setInterval(() => { if (!document.hidden) refresh(); }, 15000);
   } catch (error) {
+    setStatusPill("未连接", "bad");
     notice(error.message, "bad");
   }
 })();
