@@ -1131,6 +1131,11 @@ class CompanionPageAPI:
                 item.update(status="uncertain", error=error)
             else:
                 item.update(status="failed", error=error)
+            if item.get("work_id") and item["status"] in {"sent", "uncertain"}:
+                for work in owner.states.get(umo, {}).get("work_library", []):
+                    if work.get("id") == item["work_id"]:
+                        work["shared"] = item["status"]
+                        break
             try:
                 await owner.save()
             finally:

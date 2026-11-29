@@ -215,49 +215,48 @@ function renderWorks(openWorkId) {
   const openSeries = new Set([...host.querySelectorAll("[data-work-series][open]")].map(card => card.dataset.workSeries));
 
   filters.innerHTML = `
-    <div class="works-bar">
-      <div class="works-bar-top">
-        <div class="works-search-wrap">
-          <input id="work-search" type="text" inputmode="search" value="${escapeHTML(workSearch)}" placeholder="搜索系列名、作品标题或路径…" aria-label="搜索作品目录">
+    <div class="museum-rail">
+      <div class="museum-rail-top">
+        <div class="museum-search-pill">
+          <svg class="icon" viewBox="0 0 18 18"><circle cx="8" cy="8" r="5"/><path d="m12 12 3.5 3.5"/></svg>
+          <input id="work-search" type="text" inputmode="search" value="${escapeHTML(workSearch)}" placeholder="按画题、系列或路径检索展品…" aria-label="搜索作品目录">
         </div>
-        <div class="actions">
-          <button id="sync-companion" class="btn-small ${firstRun ? "btn-primary" : ""}" type="button">同步陪伴作品</button>
-          <button id="add-text-work" class="btn-small" type="button">+ 添加文本</button>
-          <button id="jump-works-outbox" class="btn-small ${pendingCount ? "btn-rose" : "btn-primary"}" type="button">成果箱${pendingCount ? ` <span class="outbox-badge">${pendingCount}</span>` : ""}</button>
+        <div class="museum-actions">
+          <button id="sync-companion" class="btn-small ${firstRun ? "btn-rose" : ""}" type="button">同步作品</button>
+          <button id="add-text-work" class="btn-small" type="button">+ 收录手稿</button>
+          <button id="jump-works-outbox" class="btn-small ${pendingCount ? "btn-rose" : ""}" type="button">成果箱${pendingCount ? ` <span class="outbox-badge">${pendingCount}</span>` : ""}</button>
         </div>
       </div>
 
-      <div class="works-filter-strips">
-        <div class="actions" role="group" aria-label="按类型筛选">
-          ${[["all", "全部"], ...Object.entries(workKinds)].map(([kind, label]) =>
+      <div class="museum-rail-filters">
+        <div class="museum-kind-pills" role="group" aria-label="按类型筛选">
+          ${[["all", "全部展品"], ...Object.entries(workKinds)].map(([kind, label]) =>
             `<button class="chip ${workFilter === kind ? "active" : ""}" data-filter="${kind}" type="button" aria-pressed="${workFilter === kind}">${label} ${catalogue.filter(entry => kind === "all" || entry.items[0].display_kind === kind).length}</button>`).join("")}
         </div>
-        <div class="actions" role="group" aria-label="范围筛选">
-          <button class="chip ${showWorkReferences ? "active" : ""}" id="filter-work-references" type="button" aria-pressed="${showWorkReferences}">引用资料 ${referenceCount}</button>
-          <button class="chip ${companionOnly ? "active" : ""}" id="filter-companion" type="button" aria-pressed="${companionOnly}">只看陪伴作品</button>
+        <div class="museum-scope-pills" role="group" aria-label="范围筛选">
+          <button class="chip ${showWorkReferences ? "active" : ""}" id="filter-work-references" type="button" aria-pressed="${showWorkReferences}">引用 ${referenceCount}</button>
+          <button class="chip ${companionOnly ? "active" : ""}" id="filter-companion" type="button" aria-pressed="${companionOnly}">只看陪伴库</button>
           <button class="chip ${showArchivedWorks ? "active" : ""}" id="toggle-archived" type="button" aria-pressed="${showArchivedWorks}">已移出 ${archivedCount}</button>
         </div>
       </div>
 
-      <details class="panel works-management" id="works-management" ${managementOpen ? "open" : ""}>
-        <summary><span>整理目录 · 补录文本 & 章节合订</span><span class="hint" id="works-selection-count" aria-live="polite">已选 ${compileSelection.size} 项（跨页保留）</span></summary>
+      <details class="panel works-management museum-tools" id="works-management" ${managementOpen ? "open" : ""}>
+        <summary>
+          <span>策展工具 · 补录文本与章节合订</span>
+          <span class="hint" id="works-selection-count" aria-live="polite">已选 ${compileSelection.size} 项（跨页保留） · ${escapeHTML(s.state.companion_library_status || "等待同步")}</span>
+        </summary>
         <div class="panel-body row wrap" style="justify-content:space-between">
           <div class="actions">
             <button id="rescan-works" class="btn-small" type="button">补录文本作品</button>
-            <button id="compile-works" class="btn-small btn-primary" type="button">合并已完结章节</button>
+            <button id="compile-works" class="btn-small btn-rose" type="button">合并已完结章节</button>
             <button id="clear-works-selection" class="btn-small btn-ghost" type="button" ${compileSelection.size ? "" : "disabled"}>清除选择</button>
           </div>
-          <span class="hint">合订前在正文条目中勾选举章；原章保留，不会自动发送。</span>
+          <span class="hint">合订前在正文条目中勾选章节；原章保留，不会自动发送。${s.state.companion_status ? " · " + escapeHTML(s.state.companion_status) : ""}</span>
         </div>
       </details>
-
-      <div class="works-sync-line">
-        <span>${escapeHTML(s.state.companion_library_status || "陪伴作品同步：等待首次同步")}</span>
-        ${s.state.companion_status ? `<span>${escapeHTML(s.state.companion_status)}</span>` : ""}
-      </div>
     </div>`;
 
-  const renderCard = (item, inSeries = false) => {
+  const renderCard = (item, inSeries = false, isLead = false) => {
     const kind = workKinds[item.display_kind] || "作品";
     const source = workSourceLabels[item.producer] || item.producer || "来源未记录";
     const status = item.status === "finished" ? "完稿" : item.status === "drafting" ? "草稿" : "";
@@ -268,22 +267,22 @@ function renderWorks(openWorkId) {
     const isImage = item.kind === "image";
     const id = escapeHTML(item.id);
     const coverHtml = isImage
-      ? `<div class="works-cover"><span class="works-thumb-frame" title="点击打开全屏灯箱"><svg class="icon" style="width:28px;height:28px" viewBox="0 0 24 24">${workKindMarks.image}</svg></span></div>`
-      : `<div class="works-cover"><div class="works-book-cover is-single"><span class="book-kicker">${escapeHTML(kind)} · ${escapeHTML(status || source)}</span><span class="book-title">${escapeHTML(item.title || "未命名作品")}</span><span class="book-foot"><span>${escapeHTML(dateStr)}</span><span>展开阅读 →</span></span></div></div>`;
+      ? `<div class="works-cover museum-mat"><span class="works-thumb-frame" title="点击打开全屏暗房灯箱"><svg class="icon" style="width:28px;height:28px" viewBox="0 0 24 24">${workKindMarks.image}</svg></span></div>`
+      : `<div class="works-cover museum-chapbook"><div class="works-book-cover is-single"><span class="book-kicker">${escapeHTML(kind)} · ${escapeHTML(status || source)}</span><span class="book-title">${escapeHTML(item.title || "未命名作品")}</span><span class="book-foot"><span>${escapeHTML(dateStr)}</span><span>翻开手稿 →</span></span></div></div>`;
 
-    return `<details class="work works-entry ${isImage ? "is-image" : ""}" data-work-id="${id}">
+    return `<details class="work works-entry ${isImage ? "is-image" : "is-manuscript"} ${isLead ? "is-lead" : ""}" data-work-id="${id}">
       <summary>
         ${coverHtml}
-        <div class="works-card-meta">
+        <div class="works-card-meta museum-plaque">
+          <div class="plaque-top">
+            <span class="work-title">${escapeHTML(item.title || "未命名作品")}</span>
+            ${dateStr ? `<time class="work-meta" datetime="${date.toISOString()}">${escapeHTML(dateStr)}</time>` : ""}
+          </div>
           <div class="works-entry-index">
             <span class="work-kind">${kind}</span>
-            ${dateStr ? `<time class="work-meta" datetime="${date.toISOString()}">${escapeHTML(dateStr)}</time>` : ""}
+            <span class="works-source">${escapeHTML(source)}${item.records.length > 1 ? ` · ${item.records.length} 条来源` : ""}</span>
             ${status ? `<span class="pill ${item.status === "finished" ? "gold" : ""}">${status}</span>` : ""}
             ${item.archive_status === "saved" && item.availability === "local" ? '<span class="pill ok">已备份</span>' : ""}
-          </div>
-          <span class="work-title">${escapeHTML(item.title || "未命名作品")}</span>
-          <div class="works-entry-info">
-            <span class="works-source">${escapeHTML(source)}${item.records.length > 1 ? ` · ${item.records.length} 条来源` : ""}</span>
             ${Number.isFinite(item.media_duration) && item.media_duration > 0 ? `<span class="pill">${item.media_duration.toFixed(1)} 秒</span>` : ""}
             ${series.get(item.id)?.sections?.length ? `<span class="pill">含编号 ${escapeHTML(series.get(item.id).sections.join("、"))}</span>` : ""}
             ${!["local", "inline"].includes(item.availability) ? `<span class="pill warn">${availabilityLabels[item.availability] || "来源不可用"}</span>` : ""}
@@ -328,24 +327,24 @@ function renderWorks(openWorkId) {
         <span class="works-count">${entries.length} 项 · 全画幅策展陈列</span>
       </header>
 
-      <div id="work-list">
-        ${pageEntries.map(entry => {
+      <div id="work-list" class="museum-wall">
+        ${pageEntries.map((entry, idx) => {
           const { title, items } = entry;
           if (title) items.sort((a, b) => series.get(a.id).order - series.get(b.id).order);
-          const contents = items.map(item => renderCard(item, Boolean(title))).join("");
+          const isLead = !title && workPage === 0 && idx === 0 && pageEntries.length >= 2 && items[0].kind === "image";
+          const contents = items.map(item => renderCard(item, Boolean(title), isLead)).join("");
           return title ? `<details class="work works-entry works-series" data-work-series="${escapeHTML(title)}" ${openSeries.has(title) ? "open" : ""}>
             <summary>
-              <div class="works-cover">
+              <div class="works-cover museum-slipcase">
                 <div class="works-book-cover">
-                  <span class="book-kicker">SERIES BOOKSHELF · 精装系列</span>
+                  <span class="book-kicker">ANTHOLOGY · 精装合集</span>
                   <span class="book-title">${escapeHTML(title)}</span>
-                  <span class="book-foot"><span>共 ${items.length} 册 / 章</span><span>展开书架 →</span></span>
+                  <span class="book-foot"><span>共 ${items.length} 卷 / 章</span><span>抽出书函 →</span></span>
                 </div>
               </div>
-              <div class="works-card-meta">
-                <div class="works-entry-index"><span class="work-kind">系列书架</span><span class="pill gold">${items.length} 项</span></div>
-                <span class="work-title">${escapeHTML(title)}</span>
-                <span class="works-source">点击展开全部章节与合订本</span>
+              <div class="works-card-meta museum-plaque">
+                <div class="plaque-top"><span class="work-title">${escapeHTML(title)}</span><span class="pill gold">${items.length} 册</span></div>
+                <div class="works-entry-index"><span class="work-kind">系列书函</span><span class="works-source">点击展开全部章节与合订本</span></div>
               </div>
             </summary>
             <div class="works-series-items">${contents}</div>

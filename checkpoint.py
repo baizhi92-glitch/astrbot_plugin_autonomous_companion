@@ -15,6 +15,11 @@ from .planning import blocked_project_task
 # 下一轮选中；同一件事反复"再证明一次"能挂几个小时（2026-11-10 发歌那次就是）。
 MAX_CHECKPOINT_RESUMES = 4
 
+# Older prompts let a conversational share become a resumable task title.
+WORK_SHARE_TASK = re.compile(
+    r"(?:主动)?分享\s*《([^》\r\n]{1,200})》\s*(?:的)?\s*(?:全文|正文|片段|节选)?[。！!]?"
+)
+
 
 def save_checkpoint(event):
     task = getattr(event, "checkpoint_task", "")
@@ -290,6 +295,10 @@ def next_checkpoint(state, cid, now=None):
         for item in index.values()
         if item.get("pending")
         and item.get("cid") == cid
+        and not (
+            (item.get("contract") or {}).get("mode") in {None, "reply"}
+            and WORK_SHARE_TASK.fullmatch(str(item.get("task") or "").strip())
+        )
         and int(item.get("resume_count", 0)) < MAX_CHECKPOINT_RESUMES
         and item.get("next_attempt_at", 0) <= now
         and not blocked_project_task(

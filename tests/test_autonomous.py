@@ -588,6 +588,116 @@ async def test_morning_proactive_round_marks_last_night_as_history(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "share",
+        "skip",
+        "quiet",
+        "invented",
+        "uncertain",
+        "stale",
+        "no_receipt",
+        "missing_fields",
+    ],
+)
+async def test_optional_work_sharing_uses_existing_chat_and_dispatch_receipts(
+    tmp_path, monkeypatch, case
+):
+    import hashlib
+
+    from data.plugins.astrbot_plugin_autonomous_companion import outbox
+
+    plugin, state, event = make_plugin()
+    origin = event.unified_msg_origin
+    monkeypatch.setattr(outbox.StarTools, "get_data_dir", lambda _: tmp_path)
+    folder = tmp_path / "works" / hashlib.sha256(origin.encode()).hexdigest()[:16]
+    folder.mkdir(parents=True)
+    for title, status in (
+        ("成稿", "finished"),
+        ("私稿", "drafting"),
+        ("归档", "finished"),
+    ):
+        path = folder / f"{title}.txt"
+        path.write_text(title + "\n\n原文里的那一句。", encoding="utf-8")
+        module.register_local_work(
+            state, str(path), "autonomous_save_work", title, status=status
+        )
+    work, _, archived = state["work_library"]
+    state["library_archived"] = {"id:" + archived["id"]: True}
+    decision = {"action": "chat", "task": "随便聊几句"}
+    if case == "quiet":
+        decision["notify"] = False
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text=json.dumps(decision)
+    )
+    if case in {"stale", "missing_fields"}:
+        goal = "分享《成稿》全文"
+        decision.update(action="tools", task=goal)
+        plugin.context.llm_generate.return_value.completion_text = json.dumps(decision)
+        state["execution_checkpoints"] = {
+            "old": {
+                "task_id": "old",
+                "task": goal,
+                "cid": event.cid,
+                "pending": True,
+                "contract": {"mode": "reply", "steps": []},
+                "receipts": [{"tool": "read_template_doc", "status": "interrupted"}],
+            }
+        }
+        state["future_task"] = goal
+    result = {"message": "", "summary": "模型声称已分享全文"}
+    if case not in {"skip", "missing_fields"}:
+        result.update(
+            message="《成稿》里这句我还挺喜欢的。",
+            share_work_id=work["id"],
+            share_mode="full" if case == "stale" else "excerpt",
+            share_excerpt="自己编的一句" if case == "invented" else "原文里的那一句。",
+        )
+    plugin.context.tool_loop_agent.return_value = SimpleNamespace(
+        completion_text=json.dumps(result)
+    )
+
+    async def send(chain, *, outcome):
+        outcome.segments = [chain]
+        if case == "uncertain":
+            outcome.uncertain = True
+        elif case != "no_receipt":
+            outcome.sent = [chain.chain[0].text]
+        return outcome
+
+    event.send.side_effect = send
+    await plugin.turn(origin)
+    decision_prompt = plugin.context.llm_generate.call_args.kwargs["prompt"]
+    assert "近期定稿，可选话题" in decision_prompt
+    assert "私稿" not in decision_prompt and "归档" not in decision_prompt
+    assert not state.get("outbox")
+    if case in {"stale", "missing_fields"}:
+        assert state["last_turn"]["action"] == "chat"
+        assert not state["future_task"]
+        assert module.next_checkpoint(state, event.cid) is None
+    if case != "skip":
+        assert "模型声称" not in state["last_turn"]["summary"]
+    if case in {"share", "uncertain", "stale", "no_receipt"}:
+        chain = event.send.call_args.args[0]
+        assert chain.chain[0].text.endswith("\n\n原文里的那一句。")
+        actual = state["work_library"][0]
+        assert actual["shared"] == {
+            "uncertain": "uncertain",
+            "no_receipt": "unknown",
+        }.get(case, "sent")
+        if case == "no_receipt":
+            assert "没有发送成功回执" in state["last_turn"]["summary"]
+        else:
+            assert state["last_autonomous_work_share"] > 0
+            assert not outbox.recent_share_works(state, origin, event.cid, time.time())
+    else:
+        event.send.assert_not_awaited()
+        assert not state.get("pending_message")
+        assert state["work_library"][0]["shared"] == "unknown"
+
+
+@pytest.mark.asyncio
 async def test_verified_execution_survives_later_chat_and_is_not_repeated():
     plugin, state, event = make_plugin()
     goal = "保存调研报告"

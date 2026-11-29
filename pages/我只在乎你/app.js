@@ -20,8 +20,12 @@ const TARGET_SELECT_IDS = ["overview-target", "plans-target", "works-target", "a
 function notice(text, tone = "") {
   const el = $("notice");
   if (!el) return;
-  el.textContent = text;
+  const label = $("notice-text");
+  if (label) label.textContent = text;
+  else el.textContent = text;
   el.dataset.tone = tone;
+  el.classList.remove("ok", "warn", "bad");
+  if (tone === "ok" || tone === "warn" || tone === "bad") el.classList.add(tone);
   el.hidden = false;
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => { el.hidden = true; }, tone === "bad" ? 20000 : 9000);
@@ -33,6 +37,9 @@ function setStatusPill(text, tone) {
   const label = $("plugin-status-text");
   if (label) label.textContent = text;
   else pill.textContent = text;
+  pill.classList.remove("is-ok", "is-bad");
+  if (tone === "ok") pill.classList.add("is-ok");
+  if (tone === "bad") pill.classList.add("is-bad");
   if (tone) pill.dataset.tone = tone;
   else delete pill.dataset.tone;
 }
@@ -126,7 +133,10 @@ function fillTargets(list) {
   activeGlobalUmo = chosen;
 
   const globalWrap = $("global-switcher-wrap");
-  if (globalWrap) globalWrap.hidden = !list.length;
+  if (globalWrap) {
+    globalWrap.hidden = !list.length;
+    globalWrap.classList.toggle("is-single", list.length <= 1);
+  }
   updateSwitcherAvatar(chosen);
 
   if (!changed("targets", [signature, chosen])) return;
@@ -156,8 +166,6 @@ function tab(name) {
     element.setAttribute("aria-selected", String(on));
     element.tabIndex = on ? 0 : -1;
   });
-  const crumb = $("crumb-section");
-  if (crumb) crumb.textContent = TAB_LABELS[name] || name;
   renderView(name);
 }
 
@@ -174,93 +182,174 @@ function metricIcon(name) {
   return `<svg class="icon" viewBox="0 0 18 18" aria-hidden="true" focusable="false">${metricIcons[name]}</svg>`;
 }
 
+let activePaperCard = "";
+const deskThumbCache = new Map();
+
+function buildPaperDeck(s) {
+  const cards = [];
+  const turn = s.state.last_turn || {};
+  const morning = s.state.morning_report || {};
+  if (s.state.next_speak_at) {
+    cards.push({
+      id: "speak",
+      label: "约定开口",
+      kicker: "SCHEDULED OPENING · 她记下的约定",
+      body: `她自己约定的开口时间 ${timeShort(s.state.next_speak_at)} · ${soonText(s.state.next_speak_at)}`,
+      sub: s.state.next_speak_reason || "到点会轻声提醒自己，默认开口和你说话。",
+      foot: "约定随对话自然调整",
+      actionLabel: "去手账看看",
+      actionTab: "plans",
+    });
+  }
+  if (s.state.speak_wish) {
+    cards.push({
+      id: "wish",
+      label: "心里存话",
+      kicker: "HELD NOTE · 暂存在桌角的念头",
+      body: s.state.speak_wish,
+      sub: `${agoText(s.state.speak_wish_at)}记下${s.state.speak_wish_kept ? ` · 已轻轻搁置 ${s.state.speak_wish_kept} 轮` : ""}`,
+      foot: "合适的时候会顺手告诉你",
+      actionLabel: "翻开手账",
+      actionTab: "plans",
+    });
+  }
+  if (morning.text) {
+    cards.push({
+      id: "morning",
+      label: "晨间来信",
+      kicker: "MORNING LETTER · 今日早安",
+      body: morning.text,
+      sub: `${morning.day || ""}${morning.at ? " · " + timeShort(morning.at) : ""}`,
+      foot: "每天醒来写给你的第一段话",
+      actionLabel: "调整晨间设置",
+      actionTab: "settings",
+    });
+  }
+  cards.push({
+    id: "turn",
+    label: "最近一轮",
+    kicker: `LATEST TURN · ${labels[turn.action] || turn.action || "静候"}`,
+    body: turn.summary || turn.task || "屋里很安静，她刚整理好桌面，正等着下一次自然想起你。",
+    sub: turn.reason ? `思考依据：${clipText(turn.reason, 90)}` : "没有多余打扰，按安静的节奏各自安好。",
+    foot: turn.status ? `状态 · ${labels[turn.status] || turn.status}` : "安静观察中",
+    actionLabel: "读完整日记 →",
+    actionTab: "activity",
+  });
+  return cards;
+}
+
 function renderHeroStage(list) {
   const slot = $("hero-stage");
   if (!slot) return;
   if (!list.length) {
     slot.innerHTML = `
-      <section class="onboarding-stage">
-        <div class="stage-persona">
-          <span class="stage-eyebrow">ATELIER SANCTUARY · 自主陪伴工作台</span>
-          <h2 style="font-family:var(--serif);font-size:clamp(28px,3.4vw,40px);color:#fffaf4;line-height:1.2">她也在安静地记挂你</h2>
-          <p style="color:var(--obsidian-muted);font-size:14px;max-width:48ch">${data.config?.targets?.length ? "已有对象配置，但暂时没有可用的私聊。请检查 QQ 平台是否在线、配置是否正确。" : "这里用来观察她的自主心率、安排下一次想请她做的事，也在画廊与书房里收藏她为你写下与画下的每一份作品。"}</p>
-          <div class="actions">
+      <section class="presence-stage">
+        <div class="presence-left">
+          <div class="presence-badge-row"><span class="presence-pulse">THE QUIET STUDIO · 空着的画桌</span></div>
+          <h2 class="presence-headline">窗边的画架，<br/>已经留好<em>你的位置</em></h2>
+          <p class="presence-whisper">${data.config?.targets?.length ? "已有对象配置，但暂时没有可用的私聊。请检查 QQ 平台是否在线、配置是否正确。" : "傍晚五点半的光斜斜落在画纸上。各自忙着自己的事，却也在同一间屋檐下留着一盏灯。"}</p>
+          <div class="presence-actions">
             <button id="go-setup-btn" class="btn-rose" type="button">添加第一位陪伴对象</button>
-            <button id="go-works-btn" class="btn-dark-ghost" type="button">先参观画廊</button>
+            <button id="go-works-btn" type="button">先逛逛画墙</button>
           </div>
         </div>
-        <ol class="onboarding-steps">
-          <li><em>01</em><div><b>填入 QQ 号</b><span>前往设定页填入想陪伴的私聊账号，其余参数开箱即用。</span></div></li>
-          <li><em>02</em><div><b>运行一次自检</b><span>确认平台连接、会话与模型配置就绪。</span></div></li>
-          <li><em>03</em><div><b>轻声开启陪伴</b><span>可随时请她立即判断，或在免打扰条中一键静音。</span></div></li>
-        </ol>
+        <div class="paper-deck-wrap">
+          <article class="paper-sheet">
+            <div class="paper-tabs"><span class="paper-tab is-active">入座指南</span></div>
+            <div class="paper-content">
+              <span class="paper-kicker">THREE QUIET STEPS</span>
+              <p class="paper-prose">01 · 前往「调校」填入私聊 QQ 号，其余节奏均已调好默认值。\n02 · 点右上角「刻度与静音」运行一次自检，确认通道在线。\n03 · 回到这里，她就会按安静的心率陪在你身边。</p>
+            </div>
+            <div class="paper-foot"><span>准备就绪</span><button id="stage-open-plans" type="button">打开手账</button></div>
+          </article>
+        </div>
       </section>`;
     const setupBtn = $("go-setup-btn");
     if (setupBtn) setupBtn.onclick = () => tab("settings");
     const worksBtn = $("go-works-btn");
     if (worksBtn) worksBtn.onclick = () => tab("works");
+    const plansBtn = $("stage-open-plans");
+    if (plansBtn) plansBtn.onclick = () => tab("plans");
     return;
   }
 
   const s = selectedSession("overview-target") || list[0];
-  const turn = s.state.last_turn || {};
   const progress = s.state.progress || {};
   const label = displayName(s);
-  const avatar = (label || "伴").slice(0, 1);
-  const speakAt = s.state.next_speak_at;
   const pausedUntil = s.state.pause_until > Date.now() / 1000 ? s.state.pause_until : 0;
-  const stateChip = s.running
-    ? `<span class="pill accent"><span class="pulse-dot"></span>正在行动</span>`
-    : pausedUntil
-    ? `<span class="pill warn">静音至 ${timeShort(pausedUntil)}</span>`
-    : data.enabled
-    ? `<span class="pill ok">心率平稳</span>`
-    : `<span class="pill">自主陪伴已暂停</span>`;
+  const activeProject = (s.state.projects || []).find(p => p.status === "active");
+
+  let headlineHtml = "";
+  let whisperText = "";
+  if (s.running) {
+    headlineHtml = `她此刻正停下画笔，<br/>想着<em>要怎么陪你</em>`;
+    whisperText = progress.detail || "正在安静组织这一轮的思考与行动，稍等片刻就好。";
+  } else if (pausedUntil) {
+    headlineHtml = `窗帘拉上了，<br/>安静等到 <em>${escapeHTML(timeShort(pausedUntil))}</em>`;
+    whisperText = "你吩咐过先不打扰，她会乖乖守在画室里，等静音时间结束再抬头看你。";
+  } else if (!data.enabled) {
+    headlineHtml = `画室里很安静，<br/>自主心跳<em>暂时歇着</em>`;
+    whisperText = "需要她重新按自己的节奏想起你时，去「调校」里轻轻打开总开关就好。";
+  } else if (activeProject) {
+    headlineHtml = `正在窗边画着<br/><em>《${escapeHTML(clipText(activeProject.title, 16))}》</em>`;
+    whisperText = activeProject.next_step
+      ? `眼下正准备「${activeProject.next_step}」，大约 ${soonText(s.state.next_due) || "稍后"} 会再抬头看看你。`
+      : `各自安静做着自己的事，大约 ${soonText(s.state.next_due) || "稍后"} 会再看看你。`;
+  } else {
+    headlineHtml = `黄昏的窗边很安静，<br/>她随时<em>都在这里</em>`;
+    whisperText = s.state.future_task
+      ? `桌角压着你留的字条：「${clipText(s.state.future_task, 48)}」。`
+      : `没有刻意的任务，她会按自己的心率偶尔抬头看看你、写点字或画点小稿。`;
+  }
+
+  const cards = buildPaperDeck(s);
+  if (!cards.some(c => c.id === activePaperCard)) activePaperCard = cards[0].id;
+  const currentCard = cards.find(c => c.id === activePaperCard) || cards[0];
 
   slot.innerHTML = `
-    <section class="sanctuary-stage">
-      <div class="stage-grid">
-        <div class="stage-persona">
-          <span class="stage-eyebrow">CURRENT FOCUS · 陪伴聚光灯</span>
-          <div class="stage-headline">
-            <div class="stage-monogram" aria-hidden="true">${escapeHTML(avatar)}</div>
-            <div class="stage-title-wrap">
-              <h2>${escapeHTML(label)}</h2>
-              <div class="stage-subtitle">
-                ${stateChip}
-                <span>下次观察 ${timeShort(s.state.next_due)}${s.state.next_due ? "（" + soonText(s.state.next_due) + "）" : ""}</span>
-                <span>· 基础间隔 ${escapeHTML(s.state.rhythm_minutes ?? data.config.interval_minutes)} 分钟</span>
-              </div>
-            </div>
-          </div>
-
-          ${(speakAt || s.state.speak_wish) ? `<div class="stage-whispers">
-            ${speakAt ? `<div class="stage-whisper"><span class="whisper-tag">约定开口</span><span>她自己约定的开口时间 ${timeShort(speakAt)} · ${soonText(speakAt)}${s.state.next_speak_reason ? " · " + escapeHTML(clipText(s.state.next_speak_reason, 56)) : ""}</span></div>` : ""}
-            ${s.state.speak_wish ? `<div class="stage-whisper is-wish"><span class="whisper-tag">心里存话</span><span>${escapeHTML(clipText(s.state.speak_wish, 74))}（${agoText(s.state.speak_wish_at)}记下${s.state.speak_wish_kept ? `，搁置 ${s.state.speak_wish_kept} 轮` : ""}）</span></div>` : ""}
-          </div>` : ""}
-
-          <div class="actions">
-            <button id="stage-run-now" class="btn-rose" type="button" ${(!data.enabled || s.running || pausedUntil) ? "disabled" : ""}>此刻请她判断</button>
-            <button id="stage-open-plans" class="btn-dark-ghost" type="button">打开计划簿</button>
-            <button id="stage-open-works" class="btn-dark-ghost" type="button">进入画廊</button>
-          </div>
+    <section class="presence-stage">
+      <div class="presence-left">
+        <div class="presence-badge-row">
+          <span class="presence-pulse">${escapeHTML(label)} · ${s.running ? "行动中" : pausedUntil ? "静音中" : data.enabled ? "心率平稳" : "已暂停"}</span>
+          ${s.state.next_speak_at ? `<span class="pill accent">约好 ${escapeHTML(soonText(s.state.next_speak_at))} 开口</span>` : ""}
         </div>
 
-        <div class="stage-telemetry">
-          <div class="telemetry-head">
-            <span>${s.running ? "LIVE ACTIVITY · 正在进行" : "LAST DISPATCH · 最近一轮"}</span>
-            <span>${escapeHTML(labels[turn.action] || turn.action || "静候")}</span>
-          </div>
-          <div class="telemetry-task">
-            ${escapeHTML(s.running
-              ? (progress.detail || "正在组织本轮自主思考与行动…")
-              : (turn.summary || turn.task || s.state.future_task || "当前没有固定任务，她会在合适时机自然想起你。"))}
-          </div>
-          <div class="telemetry-foot">
-            <span style="font-size:12px;color:var(--obsidian-muted)">${s.state.future_task ? "临时计划：" + escapeHTML(clipText(s.state.future_task, 38)) : "状态：自然陪伴节奏"}</span>
-            <button id="stage-open-activity" class="btn-small btn-dark-ghost" type="button">查看手记 →</button>
-          </div>
+        <h2 class="presence-headline">${headlineHtml}</h2>
+        <p class="presence-whisper">${escapeHTML(whisperText)}</p>
+
+        <div class="presence-meta-line">
+          <span>下次看你 <b>${escapeHTML(s.state.next_due ? soonText(s.state.next_due) : "待定")}</b>${s.state.next_due ? " (" + timeShort(s.state.next_due) + ")" : ""}</span>
+          <span>· 心率 <b>${escapeHTML(s.state.rhythm_minutes ?? data.config.interval_minutes)}m</b></span>
         </div>
+
+        <form id="quick-whisper-form" class="quick-note-bar">
+          <input id="quick-whisper-input" type="text" value="${escapeHTML(s.state.future_task || "")}" placeholder="顺手在桌角留一张字条，下次她看你时会先想起…" aria-label="留一张纸条给她" />
+          <button id="quick-whisper-send" class="btn-rose" type="submit">留给她</button>
+        </form>
+
+        <div class="presence-actions">
+          <button id="stage-run-now" class="btn-rose" type="button" ${(!data.enabled || s.running || pausedUntil) ? "disabled" : ""}>此刻轻唤她</button>
+          <button id="stage-open-plans" type="button">翻开手账</button>
+          <button id="stage-open-works" type="button">走进画墙</button>
+          <button id="stage-open-activity" type="button">读日记</button>
+        </div>
+      </div>
+
+      <div class="paper-deck-wrap">
+        <article class="paper-sheet">
+          <div class="paper-tabs" role="tablist" aria-label="桌面纸笺">
+            ${cards.map(c => `<button type="button" class="paper-tab ${c.id === currentCard.id ? "is-active" : ""}" data-paper-tab="${c.id}">${escapeHTML(c.label)}</button>`).join("")}
+          </div>
+          <div class="paper-content">
+            <span class="paper-kicker">${escapeHTML(currentCard.kicker)}</span>
+            <div class="paper-prose">${escapeHTML(currentCard.body)}</div>
+            ${currentCard.sub ? `<p class="paper-sub">${escapeHTML(currentCard.sub)}</p>` : ""}
+          </div>
+          <div class="paper-foot">
+            <span>${escapeHTML(currentCard.foot)}</span>
+            <button type="button" data-paper-jump="${currentCard.actionTab}">${escapeHTML(currentCard.actionLabel)}</button>
+          </div>
+        </article>
       </div>
     </section>`;
 
@@ -268,6 +357,166 @@ function renderHeroStage(list) {
   $("stage-open-plans").onclick = () => tab("plans");
   $("stage-open-works").onclick = () => tab("works");
   $("stage-open-activity").onclick = () => tab("activity");
+
+  const qForm = slot.querySelector("#quick-whisper-form");
+  if (qForm) {
+    qForm.onsubmit = async event => {
+      event.preventDefault();
+      const input = slot.querySelector("#quick-whisper-input");
+      const text = (input?.value || "").trim();
+      await perform({ umo: s.umo, action: "plan", text });
+    };
+  }
+  slot.querySelectorAll("[data-paper-tab]").forEach(btn => {
+    btn.onclick = () => {
+      activePaperCard = btn.dataset.paperTab;
+      renderHeroStage(list);
+    };
+  });
+  slot.querySelectorAll("[data-paper-jump]").forEach(btn => {
+    btn.onclick = () => tab(btn.dataset.paperJump);
+  });
+}
+
+function renderDeskArtifacts(list) {
+  const host = $("desk-artifacts");
+  if (!host) return;
+  const s = selectedSession("overview-target") || list[0];
+  if (!s) { host.innerHTML = ""; return; }
+  const archiveMarks = s.state.library_archived || {};
+  const rawLibrary = typeof uniqueLibrary === "function"
+    ? uniqueLibrary(s.state.work_library || [], archiveMarks)
+    : (s.state.work_library || []);
+  const works = rawLibrary
+    .filter(w => {
+      if (w.removed || w.reference_only) return false;
+      if (typeof isWorkArchived === "function" && isWorkArchived(w, archiveMarks)) return false;
+      const k = w.media_kind || w.display_kind || w.kind;
+      if (k === "image") return ["local", "remote"].includes(w.availability || "local");
+      return k === "text";
+    })
+    .slice()
+    .sort((a, b) => (b.modified_at || 0) - (a.modified_at || 0))
+    .slice(0, 4);
+  const pendingOutbox = (s.state.outbox || []).filter(entry => entry.status === "pending").length;
+  if (!changed("desk-artifacts", [s.umo, pendingOutbox, works.map(w => [w.id, w.title, w.modified_at, w.kind, w.availability])])) return;
+
+  if (!works.length && !pendingOutbox) {
+    host.innerHTML = "";
+    return;
+  }
+
+  host.innerHTML = `
+    <div class="artifacts-head">
+      <div>
+        <span class="scene-kicker">ON THE EASEL · 桌边刚落笔的新作</span>
+        <h3>她最近留下的画与文字</h3>
+      </div>
+      <div class="actions">
+        ${pendingOutbox ? `<button id="desk-open-outbox" class="btn-small btn-rose" type="button">待分享成果箱 · ${pendingOutbox}</button>` : ""}
+        <button id="desk-see-all-works" class="btn-small" type="button">全部画墙 →</button>
+      </div>
+    </div>
+    <div class="artifacts-strip">
+      ${works.map(w => {
+        const isImg = (w.media_kind || w.display_kind || w.kind) === "image";
+        const dateText = w.modified_at ? new Date(w.modified_at * 1000).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" }) : "";
+        return `<button type="button" class="artifact-card" data-artifact-id="${escapeHTML(w.id)}" data-artifact-kind="${isImg ? "image" : "text"}">
+          ${isImg
+            ? `<div class="artifact-visual" data-thumb-work="${escapeHTML(w.id)}"><span class="hint">载入画片…</span></div>`
+            : `<div class="artifact-visual is-text"><span>MANUSCRIPT · 手稿</span><strong>${escapeHTML(w.title || "未命名随笔")}</strong></div>`}
+          <span class="artifact-title">${escapeHTML(w.title || "未命名作品")}</span>
+          <span class="artifact-meta"><span>${isImg ? "画作" : "文字"}</span><span>${escapeHTML(dateText)}</span></span>
+        </button>`;
+      }).join("")}
+    </div>`;
+
+  const allBtn = host.querySelector("#desk-see-all-works");
+  if (allBtn) allBtn.onclick = () => tab("works");
+  const outBtn = host.querySelector("#desk-open-outbox");
+  if (outBtn) outBtn.onclick = () => { tab("works"); setTimeout(() => { const el = document.getElementById("works-outbox-panel"); if (el) el.classList.add("is-drawer-open"); const bd = document.getElementById("works-outbox-backdrop"); if (bd) bd.classList.add("is-open"); }, 80); };
+
+  const loadDeskImage = async (w) => {
+    if (typeof resolveWorkImage === "function") return await resolveWorkImage(s, w);
+    const key = `${s.umo}:${w.id}:${w.modified_at || ""}`;
+    let src = deskThumbCache.get(key);
+    if (!src) {
+      const res = await api("POST", "action", { umo: s.umo, action: "work_image", id: w.id });
+      src = res?.image || "";
+      if (src) deskThumbCache.set(key, src);
+    }
+    return src;
+  };
+
+  host.querySelectorAll("[data-thumb-work]").forEach(box => {
+    const wid = box.dataset.thumbWork;
+    const w = works.find(item => item.id === wid);
+    if (!w) return;
+    const runLoad = async () => {
+      try {
+        const src = await loadDeskImage(w);
+        if (!box.isConnected) return;
+        if (src) {
+          const img = document.createElement("img");
+          img.src = src;
+          img.alt = w.title || "画作缩略图";
+          img.loading = "lazy";
+          box.innerHTML = "";
+          box.append(img);
+        } else {
+          box.innerHTML = `<span class="hint">图片暂不可用</span>`;
+        }
+      } catch {
+        if (box.isConnected) box.innerHTML = `<span class="hint">原图暂离线</span>`;
+      }
+    };
+    if (typeof queuePreview === "function") queuePreview(runLoad);
+    else runLoad();
+  });
+
+  host.querySelectorAll("[data-artifact-id]").forEach(btn => {
+    btn.onclick = async () => {
+      const wid = btn.dataset.artifactId;
+      const w = works.find(item => item.id === wid);
+      if (!w) return;
+      const canShare = ["local", "inline", "remote"].includes(w.availability || "local");
+      const canDl = (w.availability || "local") === "local" && typeof downloadWork === "function";
+      if (btn.dataset.artifactKind === "image" && typeof openWorkLightbox === "function") {
+        try {
+          const src = await loadDeskImage(w);
+          if (src) {
+            openWorkLightbox({
+              title: w.title || "画作",
+              subtitle: w.path || w.url || "",
+              mode: "image",
+              src,
+              onShare: canShare ? () => perform({ umo: s.umo, action: "work_to_outbox", id: w.id }) : null,
+              onDownload: canDl ? () => downloadWork(s, w) : null,
+            });
+            return;
+          }
+        } catch {}
+        tab("works");
+      } else if (typeof openWorkLightbox === "function") {
+        try {
+          const res = await api("POST", "action", { umo: s.umo, action: "work_read", id: w.id });
+          const text = res?.content || "（空文件）";
+          openWorkLightbox({
+            title: w.title || "手稿",
+            subtitle: `${text.length} 字符`,
+            mode: "text",
+            content: text,
+            onShare: canShare ? () => perform({ umo: s.umo, action: "work_to_outbox", id: w.id }) : null,
+            onDownload: canDl ? () => downloadWork(s, w) : null,
+          });
+        } catch {
+          tab("works");
+        }
+      } else {
+        tab("works");
+      }
+    };
+  });
 }
 
 function renderMetrics(list) {
@@ -291,7 +540,7 @@ function renderMetrics(list) {
     </div>`
   ).join("");
   $("metrics").querySelectorAll("[data-jump]").forEach(card => {
-    const go = () => tab(card.dataset.jump);
+    const go = () => { setMeterDrawerOpen(false); tab(card.dataset.jump); };
     card.onclick = go;
     card.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } };
   });
@@ -311,17 +560,17 @@ function renderSessions(list) {
     const nextState = soonText(session.state.next_due);
     const speakAt = session.state.next_speak_at;
     const isCurrent = session.umo === current;
-    return `<article class="persona-card ${isCurrent ? "is-current" : ""}" data-focus-umo="${escapeHTML(session.umo)}">
-      <div class="persona-top">
+    return `<article class="persona-card ${isCurrent ? "is-selected" : ""}" data-focus-umo="${escapeHTML(session.umo)}">
+      <div class="persona-head">
         <div class="persona-id">
           <div class="persona-avatar" aria-hidden="true">${escapeHTML(avatar)}</div>
           <div>
-            <div class="item-title">
-              <span class="persona-name">${escapeHTML(label)}</span>
-              <span class="pill ${status[1]}">${session.running ? '<span class="pulse-dot"></span>' : ""}${status[0]}</span>
+            <div class="persona-name">
+              <span>${escapeHTML(label)}</span>
+              <span class="pill ${status[1]}">${status[0]}</span>
               ${isCurrent ? '<span class="pill dark">当前焦点</span>' : ""}
             </div>
-            <div class="persona-umo">${escapeHTML(session.umo)}</div>
+            <div class="persona-sub">${escapeHTML(session.umo)}</div>
           </div>
         </div>
         <div class="actions">
@@ -332,7 +581,7 @@ function renderSessions(list) {
       </div>
       <div class="item-sub">下次判断 ${next}${nextState ? `（${nextState}）` : ""} · ${escapeHTML(session.state.future_task ? clipText(session.state.future_task, 68) : "没有固定计划，让想法自然发生")}</div>
       ${speakAt ? `<div class="persona-note">她自己约定的开口时间 ${timeShort(speakAt)} · ${soonText(speakAt)}${session.state.next_speak_reason ? " · " + escapeHTML(clipText(session.state.next_speak_reason, 32)) : ""}</div>` : ""}
-      ${session.state.speak_wish ? `<div class="persona-note is-wish">心里存着想说的话（${agoText(session.state.speak_wish_at)}记下${session.state.speak_wish_kept ? `，已搁置 ${session.state.speak_wish_kept} 轮` : ""}）· ${escapeHTML(clipText(session.state.speak_wish, 64))}</div>` : ""}
+      ${session.state.speak_wish ? `<div class="persona-wish">心里存着想说的话（${agoText(session.state.speak_wish_at)}记下${session.state.speak_wish_kept ? `，已搁置 ${session.state.speak_wish_kept} 轮` : ""}）· ${escapeHTML(clipText(session.state.speak_wish, 64))}</div>` : ""}
       ${session.state.last_error ? `<div class="hint" data-tone="bad">${escapeHTML(session.state.last_error)}</div>` : ""}
     </article>`;
   }).join("") || `<div class="empty">${unresolved ? "对象平台尚未识别，请在设定中选择 QQ 平台实例。" : "在设定中填入对象 QQ 号，保存后自动持续运行。"}</div>`;
@@ -348,9 +597,7 @@ function renderSessions(list) {
 function renderUsage() {
   const session = selectedSession("overview-target");
   const host = $("usage");
-  const morningSlot = $("morning-card-slot");
   if (!session) {
-    if (morningSlot) morningSlot.innerHTML = "";
     host.innerHTML = '<p class="empty">先添加一个陪伴对象。</p>';
     return;
   }
@@ -378,17 +625,6 @@ function renderUsage() {
   const signature = [session.umo, usage, pool, morning, alerts, session.state.pause_until, session.state.pause_mode, session.state.available_tool_names, session.state.available_skill_names, config.daily_check_limit, config.daily_round_limit, config.daily_tool_limit, config.daily_message_limit, config.split_night_budget, config.night_window_start_hour, config.night_window_end_hour, config.night_budget_percent, config.morning_report_enabled, config.morning_report_hour, config.proactive_segmented_reply, config.proactive_segment_chars, config.proactive_segment_interval_ms];
   if (!changed("usage", signature)) return;
 
-  if (morningSlot) {
-    morningSlot.innerHTML = morning.text ? `
-      <article class="morning-postcard">
-        <div class="postcard-stamp">
-          <span>MORNING POSTCARD · 晨间来信</span>
-          <span>${escapeHTML(morning.day || "")} ${timeShort(morning.at)}</span>
-        </div>
-        <p class="postcard-body">${escapeHTML(morning.text)}</p>
-      </article>` : "";
-  }
-
   const pct = (u, l) => l > 0 ? Math.min(100, Math.round((Number(u || 0) / Number(l)) * 100)) : 0;
   const meters = [
     ["判断次数", usage.checks || 0, config.daily_check_limit],
@@ -401,8 +637,8 @@ function renderUsage() {
     <p class="hint">${escapeHTML(usage.day || "今日")} · 判断 ${usage.checks || 0}/${config.daily_check_limit || "∞"} · 执行 ${usage.rounds || 0}/${config.daily_round_limit || "∞"} · 工具 ${usage.tools || 0}/${config.daily_tool_limit || "∞"} · 发送尝试 ${usage.messages || 0}/${config.daily_message_limit || "∞"} · 失败 ${usage.failures || 0}</p>
     <div class="quota-grid">
       ${meters.map(([name, used, limit]) => `
-        <div class="quota-tile">
-          <div class="quota-row"><span>${name}</span><strong>${used}/${limit || "∞"}</strong></div>
+        <div class="quota-meter">
+          <div class="quota-meter-head"><span>${name}</span><b>${used}/${limit || "∞"}</b></div>
           <div class="quota-track"><div class="quota-fill" style="width:${pct(used, limit)}%"></div></div>
         </div>`).join("")}
     </div>
@@ -421,7 +657,7 @@ function renderUsage() {
     <div class="kv">
       <div class="kv-item"><span class="hint">额度池</span><b>${escapeHTML(poolLine)}</b></div>
       <div class="kv-item"><span class="hint">晨间记录</span><b>${escapeHTML(morningLine)}</b></div>
-      <div class="kv-item wide"><span class="hint">发送方式</span><b>${escapeHTML(segmentLine)}</b></div>
+      <div class="kv-item kv-wide"><span class="hint">发送方式</span><b>${escapeHTML(segmentLine)}</b></div>
     </div>
     ${morning.text ? `<details class="work"><summary><span class="work-kind">晨间</span><span class="work-title">${escapeHTML(morning.day || "")} 早上讲过的那段话</span><span class="work-meta">${String(morning.text).length} 字</span></summary><div class="work-detail"><pre class="text-preview">${escapeHTML(morning.text)}</pre></div></details>` : ""}
     ${alerts.length ? `<div class="persona-note is-wish"><p class="hint">读到可疑内容，原文只留了摘要：</p>${alerts.slice(-3).map(text => `<p class="hint">${escapeHTML(clipText(String(text), 90))}</p>`).join("")}</div>` : ""}
@@ -466,52 +702,79 @@ function renderActivity() {
   const fields = { trigger: "触发", action: "选择", task: "目标", reason: "依据", summary: "摘要", blocked_reason: "受阻", no_message_reason: "未发消息", error: "错误", verification: "核验", project_update_warning: "项目更新提示", continuation_status: "续行安排" };
   const verificationLabels = { verified: "已核实", unverified: "未核实", unexecuted: "未执行", observed: "已观察", failed: "失败" };
   const filterTabs = [["all", `全部 ${allJournal.length}`], ["speak", "开口与念头"], ["work", "创作与工具"], ["silent", "沉默与异常"]];
+  const turnStatusText = turn.status === "completed"
+    ? (turn.continuation_scheduled ? "本轮结束 · 已安排续行" : turn.manual_task_pending ? "本轮结束 · 任务保留" : "本轮结束")
+    : (labels[turn.status] || turn.status || "暂无");
 
   host.innerHTML = `
-    <section class="turn-spotlight">
-      <div class="rhythm-top">
-        <div>
-          <span class="stage-eyebrow">LATEST TURN · 最近一轮实况</span>
-          <h3>${session.running ? "正在行动 · " + escapeHTML(phases[progress.phase] || "启动中") : "最近一轮决策摘要"}</h3>
-          <p class="hint">${session.running && progress.detail ? escapeHTML(progress.detail) : "完整记录本轮触发原因、选择方向与核验结果"}${progress.run_id ? " · 运行 " + escapeHTML(progress.run_id) : ""}</p>
+    <div class="diary-layout">
+      <!-- 左侧：实体暖白手写信纸「最近一次的念头」 -->
+      <aside class="diary-letter-col">
+        <article class="diary-letter">
+          <div class="diary-letter-head">
+            <span class="diary-kicker">LATEST THOUGHT · 最近一轮</span>
+            <span class="pill ${turn.status === "completed" ? "ok" : turn.status === "failed" ? "bad" : ""}">${escapeHTML(turnStatusText)}</span>
+          </div>
+
+          <h3 class="diary-letter-title">${session.running ? "正在行动 · " + escapeHTML(phases[progress.phase] || "启动中") : escapeHTML(turn.task || "这一轮安静度过")}</h3>
+
+          <p class="diary-letter-summary">${escapeHTML(session.running && progress.detail ? progress.detail : (turn.summary || "还没有完成过一轮判断，她正安静守在窗边。"))}</p>
+
+          ${turn.reason ? `<blockquote class="diary-letter-reason"><span>思考依据</span>${escapeHTML(turn.reason)}</blockquote>` : ""}
+
+          <dl class="diary-meta-dl">
+            ${Object.entries(fields)
+              .filter(([key]) => !["task", "summary", "reason"].includes(key) && turn[key] !== undefined && turn[key] !== "")
+              .map(([key, label]) => `<div><dt>${label}</dt><dd>${escapeHTML(key === "verification" ? (verificationLabels[turn[key]] || turn[key]) : (labels[turn[key]] || turn[key]))}</dd></div>`).join("")}
+          </dl>
+
+          ${turn.verification_reason ? `<p class="diary-letter-foot">${escapeHTML(turn.verification_reason)}</p>` : ""}
+          ${turn.execution_contract ? `<details class="work diary-sub"><summary><span class="work-kind">契约</span><span class="work-title">本轮执行步骤</span><span class="work-meta">${(turn.execution_contract.steps || []).length} 步</span></summary><div class="work-detail"><div class="stack tight">${(turn.execution_contract.steps || []).map(step => `<p class="hint">${escapeHTML(step.goal)} · 工具 ${escapeHTML((step.tools || []).join("、") || "无")} · ${escapeHTML(step.criterion || step.accept || "")}</p>`).join("")}</div></div></details>` : ""}
+        </article>
+
+        ${events.length ? `<section class="diary-events">
+          <span class="scene-kicker">PENDING · 待处理事件</span>
+          ${events.map(item => `<div class="diary-event-row"><span class="mono">${escapeHTML(item.source)}</span><p>${escapeHTML(item.text)}</p></div>`).join("")}
+        </section>` : ""}
+
+        <details class="panel diary-tech">
+          <summary><span>凭据与连接记录</span><span class="hint">${(session.state.evidence || []).length} 凭据 · ${Object.keys(session.state.stalls || {}).length} 暂缓</span></summary>
+          <div class="panel-body stack tight">
+            ${(session.state.evidence || []).slice(-10).reverse().map(item => `<p class="hint">${timeText(item.at)} · ${escapeHTML(item.source)} · ${escapeHTML(item.text)}</p>`).join("") || '<p class="hint">暂无凭据。</p>'}
+            ${Object.entries(session.state.stalls || {}).map(([key, item]) => `<p class="hint">${escapeHTML(key.split(":")[0])} · 同一失败 ${item.count} 次 · ${escapeHTML(item.reason)}${item.until > Date.now() / 1000 ? " · 暂缓至 " + timeText(item.until) : ""}</p>`).join("")}
+            ${session.state.comfyui_observation ? `<p class="hint">ComfyUI ${timeText(session.state.comfyui_observation.checked_at)} · ${escapeHTML(session.state.comfyui_observation.url)} · ${escapeHTML(session.state.comfyui_observation.detail)}</p>` : ""}
+            <p class="hint">模板工具连接：${escapeHTML(session.state.template_mcp_status || "尚未检查")}</p>
+            <p class="hint">记忆联动：${escapeHTML(session.state.memory_status || "首次行动时检查")}</p>
+          </div>
+        </details>
+      </aside>
+
+      <!-- 右侧：干净的文学编年体墨迹时间轴 -->
+      <section class="diary-stream-col">
+        <div class="diary-stream-head">
+          <div>
+            <span class="scene-kicker">CHRONICLE · 足迹编年</span>
+            <h3>最近 ${journal.length} 笔墨迹</h3>
+          </div>
+          <div class="actions" role="group" aria-label="按行动类型筛选">
+            ${filterTabs.map(([id, text]) => `<button type="button" class="chip ${activityFilter === id ? "active" : ""}" data-activity-filter="${id}">${text}</button>`).join("")}
+          </div>
         </div>
-        <span class="pill ${turn.status === "completed" ? "ok" : turn.status === "failed" ? "bad" : "dark"}">${escapeHTML(turn.status === "completed" ? (turn.continuation_scheduled ? "本轮结束 · 已安排续行" : turn.manual_task_pending ? "本轮结束 · 任务保留" : "本轮结束") : (labels[turn.status] || turn.status || "暂无"))}</span>
-      </div>
-      <div class="kv">
-        ${Object.entries(fields).filter(([key]) => turn[key] !== undefined && turn[key] !== "").map(([key, label]) => `<div class="kv-item ${["reason", "summary", "error", "blocked_reason"].includes(key) ? "wide" : ""}"><span class="hint">${label}</span><b>${escapeHTML(key === "verification" ? (verificationLabels[turn[key]] || turn[key]) : (labels[turn[key]] || turn[key]))}</b></div>`).join("") || '<p class="hint">还没有完成过一轮判断。</p>'}
-      </div>
-      ${turn.verification_reason ? `<p class="hint" style="color:var(--obsidian-muted)">${escapeHTML(turn.verification_reason)}</p>` : ""}
-      ${turn.execution_contract ? `<details class="work"><summary><span class="work-kind">契约</span><span class="work-title">本轮执行步骤</span><span class="work-meta">${(turn.execution_contract.steps || []).length} 步</span></summary><div class="work-detail"><div class="stack tight">${(turn.execution_contract.steps || []).map(step => `<p class="hint">${escapeHTML(step.goal)} · 工具 ${escapeHTML((step.tools || []).join("、") || "无")} · ${escapeHTML(step.criterion || step.accept || "")}</p>`).join("")}</div></div></details>` : ""}
-    </section>
 
-    ${events.length ? `<section class="panel"><div class="panel-head"><div><h2>待处理事件</h2></div></div><div class="list">${events.map(item => `<div class="item"><div class="grow"><div class="item-sub">${escapeHTML(item.source)}</div><div>${escapeHTML(item.text)}</div></div></div>`).join("")}</div></section>` : ""}
-
-    <section class="panel">
-      <div class="panel-head"><div><h2>行动时间轴</h2><p class="hint">最近 ${journal.length} 条决策与结果，按最新时间置顶。</p></div></div>
-      <div class="activity-filter-bar" role="group" aria-label="按行动类型筛选">
-        ${filterTabs.map(([id, text]) => `<button type="button" class="chip ${activityFilter === id ? "active" : ""}" data-activity-filter="${id}">${text}</button>`).join("")}
-      </div>
-      ${journal.length ? `<div class="activity-timeline">
-        ${journal.map(item => {
-          const isSpeak = /^(speak|wish)_/.test(String(item.action || ""));
-          return `<article class="timeline-node ${isSpeak ? "is-highlight" : ""}">
-            <div class="item-title"><span class="pill ${isSpeak ? "accent" : ""}">${escapeHTML(labels[item.action] || item.action)}</span><span class="hint">${escapeHTML(item.time)}</span></div>
-            <pre class="text-preview">${escapeHTML(item.summary)}</pre>
-          </article>`;
-        }).join("")}
-      </div>` : '<div class="panel-body"><p class="empty">当前筛选下还没有行动记录。</p></div>'}
-    </section>
-
-    <details class="panel">
-      <summary><span>事实凭据与重复失败</span><span class="hint">${(session.state.evidence || []).length} 条凭据 · ${Object.keys(session.state.stalls || {}).length} 项暂缓</span></summary>
-      <div class="panel-body stack tight">
-        ${(session.state.evidence || []).slice(-10).reverse().map(item => `<p class="hint">${timeText(item.at)} · ${escapeHTML(item.source)} · ${escapeHTML(item.text)}</p>`).join("") || '<p class="hint">暂无凭据。</p>'}
-        ${Object.entries(session.state.stalls || {}).map(([key, item]) => `<p class="hint">${escapeHTML(key.split(":")[0])} · 同一失败 ${item.count} 次 · ${escapeHTML(item.reason)}${item.until > Date.now() / 1000 ? " · 暂缓至 " + timeText(item.until) : ""}</p>`).join("")}
-        ${session.state.comfyui_observation ? `<p class="hint">ComfyUI ${timeText(session.state.comfyui_observation.checked_at)} · ${escapeHTML(session.state.comfyui_observation.url)} · ${escapeHTML(session.state.comfyui_observation.detail)}</p>` : ""}
-        <p class="hint">模板工具连接：${escapeHTML(session.state.template_mcp_status || "尚未检查")}</p>
-        <p class="hint">记忆联动：${escapeHTML(session.state.memory_status || "首次行动时检查")}</p>
-      </div>
-    </details>
+        ${journal.length ? `<ol class="diary-entries">
+          ${journal.map(item => {
+            const isSpeak = /^(speak|wish)_/.test(String(item.action || ""));
+            return `<li class="diary-entry ${isSpeak ? "is-speak" : ""}">
+              <time class="diary-time">${escapeHTML(item.time)}</time>
+              <div class="diary-entry-body">
+                <span class="pill ${isSpeak ? "accent" : ""}">${escapeHTML(labels[item.action] || item.action)}</span>
+                <p>${escapeHTML(item.summary)}</p>
+              </div>
+            </li>`;
+          }).join("")}
+        </ol>` : '<div class="empty">这一类筛选下还没有足迹。</div>'}
+      </section>
+    </div>
   `;
 
   host.querySelectorAll("[data-activity-filter]").forEach(button => {
@@ -683,69 +946,74 @@ function renderSettings() {
     .filter(([, present]) => present.length > 0);
 
   host.innerHTML = `
-    <div class="settings-toolbar">
-      <input id="settings-search" class="settings-search-input" type="search" value="${escapeHTML(settingsSearchQuery)}" placeholder="搜索任意配置项、英文键名或说明（如 夜间 / 预算 / 分段 / ComfyUI）" aria-label="搜索配置项">
-      <span id="settings-search-count" class="hint" aria-live="polite"></span>
-      <button id="settings-expand-all" class="btn-small" type="button">全部展开</button>
-      <button id="settings-collapse-all" class="btn-small" type="button">全部收起</button>
-    </div>
-
-    <div class="settings-layout">
-      <aside class="settings-nav" aria-label="配置分组导航">
-        <span class="settings-nav-label">配置目录</span>
-        <button type="button" class="settings-nav-item active" data-nav-target="settings-sec-setup"><span>${escapeHTML(title)}</span><span class="nav-count">基础</span></button>
-        ${visibleAdvanced.map(([groupTitle, present]) => `<button type="button" class="settings-nav-item" data-nav-target="settings-grp-${escapeHTML(present[0])}"><span>${escapeHTML(groupTitle)}</span><span class="nav-count">${present.length}</span></button>`).join("")}
-      </aside>
-
-      <div class="settings-main">
-        <section class="panel settings-setup" id="settings-sec-setup">
-          <div class="settings-setup-head">
-            <div>
-              <h3>${escapeHTML(title)}</h3>
-              <p class="hint">${escapeHTML(lead)}</p>
-            </div>
-            <span class="pill ${targetCount ? "accent" : "dark"}">${targetCount ? `已保存 ${targetCount} 个对象` : "尚未添加对象"}</span>
-          </div>
-          <div class="settings-setup-fields">
-            <div class="settings-targets">${data.schema[targetsKey] ? fieldHTML(targetsKey, {
-              title: "01 · 添加对象 QQ 号",
-              description: "每行填一个 QQ 号；也可以直接填完整私聊会话 ID。",
-            }) : ""}</div>
-            ${showPlatform ? platformField : ""}
-            <p class="hint">${escapeHTML(platformNote)}${data.config.enabled === false ? " · 自主陪伴已关闭" : ""}</p>
-            <details class="panel settings-runtime">
-              <summary><span>运行开关与平台选项</span></summary>
-              <div class="panel-body stack">${data.schema[enabledKey] ? fieldHTML(enabledKey) : ""}${showPlatform ? "" : platformField}</div>
-            </details>
-          </div>
-          <div class="settings-save-row">
-            <span class="hint">修改后立即生效，无需重启 AstrBot。</span>
-            <button id="save-settings" class="btn-primary" data-settings-save type="submit">保存设置</button>
-          </div>
-        </section>
-
-        <details class="panel settings-advanced">
-          <summary><span class="settings-summary"><strong>更多设置</strong><span class="hint">全部 ${visibleAdvanced.length} 组参数均已有推荐默认值；点左侧目录或搜索直达。</span></span><span class="pill">${visibleAdvanced.length} 组</span></summary>
-          <div class="settings-advanced-body">
-            ${visibleAdvanced.map(([groupTitle, present, description]) => `
-              <details class="panel settings-group" id="settings-grp-${escapeHTML(present[0])}" data-settings-section="${escapeHTML(present[0])}" data-group-title="${escapeHTML(groupTitle)}"${opened.has(present[0]) ? " open" : ""}>
-                <summary><span class="settings-summary"><strong>${escapeHTML(groupTitle)}</strong><span class="hint">${escapeHTML(description)}</span></span><span class="pill">${present.length} 项</span></summary>
-                <div class="panel-body field-grid">${present.map(key => fieldHTML(key)).join("")}</div>
-              </details>`).join("")}
-            <div class="settings-save-row">
-              <span class="hint">折叠中的修改也会一起保存。</span>
-              <button class="btn-primary" data-settings-save type="submit">保存全部设置</button>
-            </div>
-          </div>
-        </details>
-
-        <div class="settings-sticky-bar" id="settings-sticky-bar">
-          <div class="sticky-status">
-            <span class="sticky-dot" aria-hidden="true"></span>
-            <span id="settings-sticky-status">所有设定已同步，保存后无需重启</span>
-          </div>
-          <button class="btn-rose btn-small" data-settings-save type="submit">保存全部设定</button>
+    <div class="calib-workbench">
+      <!-- 顶部：居中搜素胶囊 + 快捷分类胶片条（彻底取代传统 SaaS 左侧菜单栏） -->
+      <div class="calib-bar">
+        <div class="calib-search-pill">
+          <svg class="icon" viewBox="0 0 18 18"><circle cx="8" cy="8" r="5"/><path d="m12 12 3.5 3.5"/></svg>
+          <input id="settings-search" class="settings-search-input" type="search" value="${escapeHTML(settingsSearchQuery)}" placeholder="搜索任意调校项（例如：夜间 / 晨间 / 分段 / 预算 / ComfyUI）…" aria-label="搜索配置项">
+          <span id="settings-search-count" class="hint" aria-live="polite"></span>
         </div>
+        <div class="actions">
+          <button id="settings-expand-all" class="btn-small" type="button">展开全部抽屉</button>
+          <button id="settings-collapse-all" class="btn-small" type="button">合上抽屉</button>
+        </div>
+      </div>
+
+      <nav class="calib-pills" aria-label="配置分组导航">
+        <button type="button" class="calib-pill active" data-nav-target="settings-sec-setup"><span>00 · ${escapeHTML(title)}</span></button>
+        ${visibleAdvanced.map(([groupTitle, present], idx) => `<button type="button" class="calib-pill" data-nav-target="settings-grp-${escapeHTML(present[0])}"><span>${String(idx + 1).padStart(2, "0")} · ${escapeHTML(groupTitle)}</span><em>${present.length}</em></button>`).join("")}
+      </nav>
+
+      <!-- 核心实体暖白卡片：第一步只填对象，像一张贴在画室门上的入住名片 -->
+      <section class="calib-paper-card settings-setup" id="settings-sec-setup">
+        <div class="calib-paper-left">
+          <span class="paper-kicker">ESSENTIAL SETUP · 画室门牌</span>
+          <h3>${escapeHTML(title)}</h3>
+          <p class="calib-paper-lead">${escapeHTML(lead)}</p>
+          <span class="pill ${targetCount ? "accent" : ""}">${targetCount ? `已保存 ${targetCount} 个对象` : "尚未添加对象"}</span>
+        </div>
+
+        <div class="calib-paper-right">
+          <div class="settings-targets">${data.schema[targetsKey] ? fieldHTML(targetsKey, {
+            title: "01 · 添加对象 QQ 号",
+            description: "每行填一个 QQ 号；也可以直接填完整私聊会话 ID。",
+          }) : ""}</div>
+          ${showPlatform ? platformField : ""}
+          <p class="calib-paper-note">${escapeHTML(platformNote)}${data.config.enabled === false ? " · 自主陪伴已关闭" : ""}</p>
+          <details class="panel settings-runtime">
+            <summary><span>运行开关与平台选项</span></summary>
+            <div class="panel-body stack">${data.schema[enabledKey] ? fieldHTML(enabledKey) : ""}${showPlatform ? "" : platformField}</div>
+          </details>
+          <div class="calib-paper-actions">
+            <span class="calib-paper-hint">修改后立即生效，无需重启 AstrBot。</span>
+            <button id="save-settings" class="btn-rose" data-settings-save type="submit">保存设置</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 进阶参数柜：大标题抽屉式陈列 -->
+      <details class="panel settings-advanced calib-cabinet">
+        <summary><span class="settings-summary"><strong>更多设置 · 画室精调参数柜</strong><span class="hint">全部 ${visibleAdvanced.length} 组参数均已有柔和默认值；点上方编号胶囊或搜索直接拉开对应抽屉。</span></span><span class="pill gold">${visibleAdvanced.length} 组抽屉</span></summary>
+        <div class="settings-advanced-body calib-drawer-grid">
+          ${visibleAdvanced.map(([groupTitle, present, description], idx) => `
+            <details class="panel settings-group" id="settings-grp-${escapeHTML(present[0])}" data-settings-section="${escapeHTML(present[0])}" data-group-title="${escapeHTML(groupTitle)}"${opened.has(present[0]) ? " open" : ""}>
+              <summary><span class="settings-summary"><strong>${String(idx + 1).padStart(2, "0")} · ${escapeHTML(groupTitle)}</strong><span class="hint">${escapeHTML(description)}</span></span><span class="pill">${present.length} 项</span></summary>
+              <div class="panel-body field-grid">${present.map(key => fieldHTML(key)).join("")}</div>
+            </details>`).join("")}
+          <div class="settings-save-row">
+            <span class="hint">折叠中的修改也会一起保存。</span>
+            <button class="btn-rose" data-settings-save type="submit">保存全部设置</button>
+          </div>
+        </div>
+      </details>
+
+      <div class="settings-sticky-bar" id="settings-sticky-bar">
+        <div class="sticky-status">
+          <span class="sticky-dot" aria-hidden="true"></span>
+          <span id="settings-sticky-status">所有设定已同步，保存后无需重启</span>
+        </div>
+        <button class="btn-rose btn-small" data-settings-save type="submit">保存全部设定</button>
       </div>
     </div>
   `;
@@ -785,7 +1053,7 @@ function renderSettings() {
 function renderView(name) {
   if (!data) return;
   const list = sessions();
-  if (name === "overview") { renderHeroStage(list); renderMetrics(list); renderSessions(list); renderUsage(); }
+  if (name === "overview") { renderHeroStage(list); renderDeskArtifacts(list); renderMetrics(list); renderSessions(list); renderUsage(); }
   if (name === "plans" && !planDirty && !activePageDialogs) renderPlans();
   if (name === "works") renderWorks();
   if (name === "activity") renderActivity();
@@ -796,6 +1064,7 @@ function render() {
   const list = sessions();
   fillTargets(list);
   renderHeroStage(list);
+  renderDeskArtifacts(list);
   renderMetrics(list);
   renderSessions(list);
   renderView(activeTab);
@@ -901,13 +1170,73 @@ if (tabsNav) {
 }
 
 $("refresh").onclick = refresh;
+const noticeClose = $("notice-close");
+if (noticeClose) noticeClose.onclick = () => { const el = $("notice"); if (el) el.hidden = true; };
+
+const moodToggle = $("mood-toggle");
+function applyStudioMood(mood) {
+  const isDay = mood === "day";
+  if (document.documentElement) {
+    if (isDay) document.documentElement.dataset.mood = "day";
+    else delete document.documentElement.dataset.mood;
+  }
+  if (moodToggle) {
+    moodToggle.title = isDay ? "切回黄昏画室" : "切换白昼画室";
+    moodToggle.innerHTML = isDay
+      ? '<svg class="icon" viewBox="0 0 18 18"><path d="M14.2 10.6A5.6 5.6 0 1 1 7.4 3.8a4.4 4.4 0 0 0 6.8 6.8Z"/></svg>'
+      : '<svg class="icon" viewBox="0 0 18 18"><circle cx="9" cy="9" r="3.2"/><path d="M9 2v1.6M9 14.4V16M2 9h1.6M14.4 9H16M4.1 4.1l1.1 1.1M12.8 12.8l1.1 1.1M13.9 4.1l-1.1 1.1M5.2 12.8l-1.1 1.1"/></svg>';
+  }
+}
+try {
+  applyStudioMood(window.localStorage ? window.localStorage.getItem("quiet-studio-mood-v7") || "twilight" : "twilight");
+} catch {
+  applyStudioMood("twilight");
+}
+if (moodToggle) {
+  moodToggle.onclick = () => {
+    const next = document.documentElement?.dataset?.mood === "day" ? "twilight" : "day";
+    applyStudioMood(next);
+    try { if (window.localStorage) window.localStorage.setItem("quiet-studio-mood-v7", next); } catch {}
+  };
+}
+
+// 顶部轻时钟（随真实时间轻轻跳动）
+function updateAmbientClock() {
+  const el = $("ambient-clock");
+  if (!el) return;
+  const now = new Date();
+  const h = now.getHours();
+  const phase = h < 6 ? "深夜" : h < 11 ? "晨间" : h < 14 ? "正午" : h < 17 ? "午后" : h < 20 ? "黄昏" : "夜色";
+  el.textContent = `${String(h).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")} · ${phase}`;
+}
+updateAmbientClock();
+setInterval(updateAmbientClock, 30000);
+
+// 右侧「刻度与静音」抽屉开关
+const meterDrawer = $("meter-drawer");
+const meterBackdrop = $("meter-backdrop");
+const meterBtn = $("meter-drawer-btn");
+const meterClose = $("meter-close");
+function setMeterDrawerOpen(open) {
+  if (meterDrawer) {
+    meterDrawer.classList.toggle("is-open", open);
+    meterDrawer.setAttribute("aria-hidden", String(!open));
+  }
+  if (meterBackdrop) meterBackdrop.hidden = !open;
+}
+if (meterBtn) meterBtn.onclick = () => setMeterDrawerOpen(true);
+if (meterClose) meterClose.onclick = () => setMeterDrawerOpen(false);
+if (meterBackdrop) meterBackdrop.onclick = () => setMeterDrawerOpen(false);
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && meterDrawer && meterDrawer.classList.contains("is-open")) setMeterDrawerOpen(false);
+});
 const globalTarget = $("global-target");
 if (globalTarget) globalTarget.onchange = () => selectGlobalTarget(globalTarget.value);
 $("overview-target").onchange = () => selectGlobalTarget($("overview-target").value);
 $("activity-target").onchange = () => selectGlobalTarget($("activity-target").value);
 
 const manageTargets = $("manage-targets");
-if (manageTargets) manageTargets.onclick = () => tab("settings");
+if (manageTargets) manageTargets.onclick = () => { setMeterDrawerOpen(false); tab("settings"); };
 
 $("run-diag").onclick = async () => {
   const button = $("run-diag");

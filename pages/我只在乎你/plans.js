@@ -1,7 +1,7 @@
 "use strict";
 let planDirty = false;
 let notesFilter = "all";
-let notesCollapsed = null;
+let notebookSpread = "letter";
 const planDrafts = new Set();
 
 function plansHasUnsaved() { return planDirty; }
@@ -87,7 +87,7 @@ function renderPlans() {
   const s = plansSession();
   const host = $("plans-content");
   if (!s) {
-    host.innerHTML = '<div class="empty">先添加一个陪伴对象，任务与项目会保存在这里。</div>';
+    host.innerHTML = '<div class="empty">先添加一个陪伴对象，手账与纸条会收在这里。</div>';
     return;
   }
   const settings = data.config;
@@ -98,7 +98,7 @@ function renderPlans() {
   const activeJobs = jobs.filter(job => !["completed", "cancelled"].includes(job.status));
   const finishedJobs = jobs.filter(job => ["completed", "cancelled"].includes(job.status)).reverse();
   const jobTone = status => status === "running" ? "accent" : status === "completed" ? "ok" : status === "failed" ? "bad" : status === "waiting" ? "warn" : "";
-  const jobCard = job => `<details class="work" ${["running", "waiting", "failed"].includes(job.status) ? "open" : ""}><summary><span class="work-kind">后台</span><span class="work-title">${escapeHTML(job.title)}</span><span class="pill ${jobTone(job.status)}">${escapeHTML(({queued:"排队中",running:"执行中",waiting:"等待核对",paused:"已暂停",failed:"失败",completed:"已完成",cancelled:"已取消"})[job.status] || job.status)}</span></summary><div class="work-detail stack"><p>${escapeHTML(job.goal)}</p><p class="hint">已推进 ${job.steps} 个阶段 · 尝试 ${job.attempts} 次</p>${job.error ? `<p class="hint" data-tone="bad">${escapeHTML(job.error)}</p>` : ""}<pre class="text-preview">${escapeHTML(job.result || "尚无结果")}</pre><details><summary>阶段记录（${(job.log || []).length}）</summary>${(job.log || []).map(entry => `<p class="hint">${timeText(entry.at)} · ${escapeHTML(entry.summary)}</p>`).join("") || '<p class="hint">暂无阶段记录</p>'}</details><div class="actions">${([...(["queued","running"].includes(job.status) ? ["pause","cancel"] : ["paused","waiting","failed"].includes(job.status) ? ["resume","cancel"] : []), "delete"]).map(op => `<button class="btn-small ${op === "delete" ? "btn-danger" : ""}" data-long-task="${escapeHTML(job.id)}" data-operation="${op}" type="button">${({pause:"暂停",resume:"核对后恢复",cancel:"取消",delete:"删除记录"})[op]}</button>`).join("")}</div></div></details>`;
+  const jobCard = job => `<details class="work nb-subcard" ${["running", "waiting", "failed"].includes(job.status) ? "open" : ""}><summary><span class="work-kind">后台</span><span class="work-title">${escapeHTML(job.title)}</span><span class="pill ${jobTone(job.status)}">${escapeHTML(({queued:"排队中",running:"执行中",waiting:"等待核对",paused:"已暂停",failed:"失败",completed:"已完成",cancelled:"已取消"})[job.status] || job.status)}</span></summary><div class="work-detail stack"><p>${escapeHTML(job.goal)}</p><p class="hint">已推进 ${job.steps} 个阶段 · 尝试 ${job.attempts} 次</p>${job.error ? `<p class="hint" data-tone="bad">${escapeHTML(job.error)}</p>` : ""}<pre class="text-preview">${escapeHTML(job.result || "尚无结果")}</pre><details><summary>阶段记录（${(job.log || []).length}）</summary>${(job.log || []).map(entry => `<p class="hint">${timeText(entry.at)} · ${escapeHTML(entry.summary)}</p>`).join("") || '<p class="hint">暂无阶段记录</p>'}</details><div class="actions">${([...(["queued","running"].includes(job.status) ? ["pause","cancel"] : ["paused","waiting","failed"].includes(job.status) ? ["resume","cancel"] : []), "delete"]).map(op => `<button class="btn-small ${op === "delete" ? "btn-danger" : ""}" data-long-task="${escapeHTML(job.id)}" data-operation="${op}" type="button">${({pause:"暂停",resume:"核对后恢复",cancel:"取消",delete:"删除记录"})[op]}</button>`).join("")}</div></div></details>`;
 
   const allNotes = Object.entries(s.state.notes || {}).sort((a, b) => {
     const rank = ([, note]) => (note.kind === "preference" ? 2 : note.confirmed ? 1 : 0);
@@ -117,93 +117,118 @@ function renderPlans() {
     const tone = !activityInfo.enough ? "hour-off" : value >= activityTop * 0.5 ? "hour-on" : "";
     return `<span class="hour ${tone}" data-hour="${hour}" title="${String(hour).padStart(2, "0")}:00" style="height:${Math.max(Math.round((value / activityTop) * 58), 3)}px"></span>`;
   }).join("");
-  const isNotesCollapsed = notesCollapsed === null ? allNotes.length > 4 : notesCollapsed;
   const appointments = s.state.appointments || [];
   const checkpoints = Object.values(s.state.execution_checkpoints || {});
   if (s.state.execution_checkpoint && !checkpoints.length) checkpoints.push(s.state.execution_checkpoint);
   const cancelled = s.state.cancelled_tasks || [];
+  const ownerName = typeof displayName === "function" ? displayName(s) : (s.state.identity?.user_name || s.umo);
+
+  const bookmarks = [
+    ["letter", "01", "留笺与心率", s.state.future_task ? "有字条" : ""],
+    ["projects", "02", "项目与长任务", workingProjects.length ? `${workingProjects.length} 进行中` : ""],
+    ["notes", "03", "关于你的便签", `${allNotes.length}`],
+    ["rhythm", "04", "作息与条件", activityInfo.samples ? `${activityInfo.samples} 次` : ""],
+  ];
 
   host.innerHTML = `
-    <section class="rhythm-console" id="plan-rhythm">
-      <div class="rhythm-top">
-        <div>
-          <span class="stage-eyebrow">HEARTBEAT & OPENING · 她的节奏</span>
-          <h3>${escapeHTML(typeof displayName === "function" ? displayName(s) : (s.state.identity?.user_name || s.umo))} 的自主心率</h3>
-          <p class="hint">${settings.adaptive_frequency ? "自主调整已开启" : "固定配置节奏"} · ${settings.self_scheduled_speak === false ? "自己约定开口已关闭" : "可自己约定开口"}</p>
-        </div>
-        <button id="rhythm-reset" class="btn-small btn-dark-ghost" type="button">恢复默认间隔</button>
-      </div>
+    <div class="notebook-desk">
+      <nav class="nb-bookmarks" aria-label="手账章节书签">
+        ${bookmarks.map(([id, num, label, badge]) => `
+          <button type="button" class="nb-bookmark ${notebookSpread === id ? "is-active" : ""}" data-nb-spread="${id}">
+            <span class="nb-bm-num">${num}</span>
+            <span class="nb-bm-label">${label}</span>
+            ${badge ? `<span class="nb-bm-badge">${escapeHTML(badge)}</span>` : ""}
+          </button>`).join("")}
+      </nav>
 
-      <div class="rhythm-dials">
-        <div class="rhythm-dial"><b>${escapeHTML(settings.adaptive_frequency ? (s.state.rhythm_minutes ?? settings.interval_minutes) : settings.interval_minutes)}</b><span>当前基础间隔 · 分钟</span></div>
-        <div class="rhythm-dial"><b>${escapeHTML(s.state.rounds || 0)}</b><span>本窗口已执行 · 上限 ${escapeHTML(settings.max_rounds)}</span></div>
-        <div class="rhythm-dial" data-tone="${s.state.next_speak_at ? "accent" : ""}"><b>${escapeHTML(s.state.next_speak_at ? soonText(s.state.next_speak_at) : "未约定")}</b><span>她自己约定的开口</span></div>
-      </div>
-
-      ${(s.state.next_speak_at || s.state.speak_wish) ? `<div class="stage-whispers">
-        ${s.state.next_speak_at ? `<div class="stage-whisper"><span class="whisper-tag">约定开口</span><span>她自己约定的开口时间 ${timeShort(s.state.next_speak_at)}${s.state.next_speak_reason ? " · " + escapeHTML(clipText(s.state.next_speak_reason, 60)) : ""} · 到点只唤醒她一次，默认开口说话</span></div>` : ""}
-        ${s.state.speak_wish ? `<div class="stage-whisper is-wish"><span class="whisper-tag">心里存话</span><span>心里存着想说的话（${agoText(s.state.speak_wish_at)}记下${s.state.speak_wish_kept ? `，已搁置 ${s.state.speak_wish_kept} 轮` : ""}）：${escapeHTML(clipText(s.state.speak_wish, 80))}</span></div>` : ""}
-      </div>` : ""}
-
-      <div class="row wrap" style="justify-content:space-between;color:var(--obsidian-muted);font-size:12px">
-        <span>${escapeHTML(s.state.rhythm_reason || "尚未自主调整，使用默认节奏")} · 下次判断 ${timeShort(s.state.next_due)}${s.state.next_due ? "（" + soonText(s.state.next_due) + "）" : ""}</span>
-        <span>${s.state.next_task && s.state.window_end > Date.now() / 1000 ? "续行：" + escapeHTML(s.state.next_task) + " · 窗口至 " + timeText(s.state.window_end) : escapeHTML(s.state.continuation_status || "暂无短时续行安排")}</span>
-      </div>
-      ${s.state.rhythm_ignored_reason ? `<p class="hint" style="color:var(--obsidian-muted)">最近忽略的调频：${escapeHTML(s.state.rhythm_ignored_reason)}</p>` : ""}
-      ${s.state.speak_ignored_reason ? `<p class="hint" style="color:var(--obsidian-muted)">最近忽略的开口约定：${escapeHTML(s.state.speak_ignored_reason)}</p>` : ""}
-      ${(s.state.rhythm_history || []).length ? `<details class="work"><summary><span class="work-kind">历史</span><span class="work-title">最近节奏变化</span><span class="work-meta">${(s.state.rhythm_history || []).length} 条</span></summary><div class="work-detail"><div class="stack tight">${[...(s.state.rhythm_history || [])].reverse().map(item => `<p class="hint">${timeText(item.at)} · ${escapeHTML(item.minutes)} 分钟 · ${escapeHTML(item.reason)}</p>`).join("")}</div></div></details>` : ""}
-    </section>
-
-    <div class="plans-desk">
-      <div class="plans-col">
-        <section class="panel letter-paper" id="plan-next">
-          <div class="panel-head">
-            <div><h2>下一次想请她做的事</h2><p class="hint">像一张夹在手账里的便签；她会结合新对话自然判断，也可随时撤回。</p></div>
-            <span class="pill ${s.state.future_task ? "accent" : ""}">${s.state.future_task ? "已有临时安排" : "自然发生"}</span>
-          </div>
-          <div class="panel-body stack">
+      <div class="nb-hardcover">
+        <!-- 跨页 01：留笺与心率 -->
+        <div class="nb-spread ${notebookSpread === "letter" ? "is-open" : "is-folded"}" data-spread-pane="letter">
+          <section class="nb-page nb-page-left letter-paper" id="plan-next">
+            <div class="nb-page-head">
+              <div>
+                <span class="nb-folio">PAGE 01 · 夹在书页里的纸条</span>
+                <h3>下一次想请她做的事</h3>
+              </div>
+              <span class="pill ${s.state.future_task ? "accent" : ""}">${s.state.future_task ? "已有临时安排" : "自然发生"}</span>
+            </div>
+            <p class="nb-lead">写在这里的话，会在她下次抬头看你时先映入眼帘；她仍会结合最新聊天自然判断，随时可以撤回。</p>
             ${s.state.pending_message ? `
-            <div class="persona-note">
+            <div class="nb-slip">
               <div class="row wrap" style="justify-content:space-between">
                 <strong>后台轮暂存的话（待补发）</strong>
                 <button id="discard-pending-message" class="btn-small btn-danger" type="button">丢弃</button>
               </div>
-              <p class="hint" style="margin:4px 0 8px">上次后台工作时写下、尚未发出的话，下次正常主动时自动补发${s.state.pending_message.expires_at ? "，过期时间 " + timeText(s.state.pending_message.expires_at) : ""}。</p>
+              <p class="nb-sub">上次后台工作时写下、尚未发出的话，下次正常主动时自动补发${s.state.pending_message.expires_at ? "，过期时间 " + timeText(s.state.pending_message.expires_at) : ""}。</p>
               <pre class="text-preview">${escapeHTML(s.state.pending_message.content || "")}</pre>
             </div>` : ""}
             <textarea id="plan-editor" maxlength="2000" aria-label="未来计划" placeholder="写下想让她在下一次主动时做的事…">${escapeHTML(s.state.future_task || "")}</textarea>
-            <div class="row wrap" style="justify-content:space-between">
+            <div class="nb-page-foot">
               <div class="actions">
                 <button id="save-plan" class="btn-rose" type="button">保存计划</button>
                 <button id="cancel-plan" class="btn-small" type="button">取消临时任务</button>
                 <button id="preview-plan" class="btn-small" type="button">仅预览判断</button>
               </div>
-              <span class="hint">${s.state.manual_plan_expires_at ? "有效至 " + timeText(s.state.manual_plan_expires_at) : "按默认有效期执行"}</span>
+              <span class="nb-folio-note">${s.state.manual_plan_expires_at ? "有效至 " + timeText(s.state.manual_plan_expires_at) : "按默认有效期执行"}</span>
             </div>
-            <p class="hint">${escapeHTML(s.state.plan_status || "尚未手动保存。暂停、预算及工具条件仍然生效。")}</p>
-          </div>
-        </section>
+            <p class="nb-sub">${escapeHTML(s.state.plan_status || "尚未手动保存。暂停、预算及工具条件仍然生效。")}</p>
+          </section>
 
-        <section class="panel" id="plan-projects">
-          <div class="panel-head">
-            <div><h2>持续项目桌面</h2><p class="hint">直出目标、进展与下一步，不再层层折叠 · 已占 ${workingProjects.length} / 5 栏位。</p></div>
-            <button id="add-project" class="btn-small btn-primary" type="button">+ 新建项目</button>
-          </div>
-          <div class="panel-body stack">
-            <div class="project-boards">
+          <section class="nb-page nb-page-right" id="plan-rhythm">
+            <div class="nb-page-head">
+              <div>
+                <span class="nb-folio">PAGE 02 · 她的心率与约定</span>
+                <h3>${escapeHTML(ownerName)} 的节奏刻度</h3>
+              </div>
+              <button id="rhythm-reset" class="btn-small" type="button">恢复默认间隔</button>
+            </div>
+            <p class="nb-lead">${settings.adaptive_frequency ? "自主调整已开启" : "固定配置节奏"} · ${settings.self_scheduled_speak === false ? "自己约定开口已关闭" : "可自己约定开口"}</p>
+
+            <div class="nb-stat-strip">
+              <div class="nb-stat"><b>${escapeHTML(settings.adaptive_frequency ? (s.state.rhythm_minutes ?? settings.interval_minutes) : settings.interval_minutes)}</b><span>基础间隔 · 分钟</span></div>
+              <div class="nb-stat"><b>${escapeHTML(s.state.rounds || 0)}</b><span>本窗口 · 上限 ${escapeHTML(settings.max_rounds)}</span></div>
+              <div class="nb-stat ${s.state.next_speak_at ? "is-accent" : ""}"><b>${escapeHTML(s.state.next_speak_at ? soonText(s.state.next_speak_at) : "未约定")}</b><span>她自己约定的开口</span></div>
+            </div>
+
+            ${(s.state.next_speak_at || s.state.speak_wish) ? `<div class="nb-slips">
+              ${s.state.next_speak_at ? `<div class="nb-slip is-rose"><span class="nb-slip-tag">约定开口 · SCHEDULED</span>她自己约定的开口时间 ${timeShort(s.state.next_speak_at)}${s.state.next_speak_reason ? " · " + escapeHTML(clipText(s.state.next_speak_reason, 60)) : ""} · 到点只唤醒她一次，默认开口说话</div>` : ""}
+              ${s.state.speak_wish ? `<div class="nb-slip is-gold"><span class="nb-slip-tag">心里存话 · HELD NOTE</span>心里存着想说的话（${agoText(s.state.speak_wish_at)}记下${s.state.speak_wish_kept ? `，已搁置 ${s.state.speak_wish_kept} 轮` : ""}）：${escapeHTML(clipText(s.state.speak_wish, 80))}</div>` : ""}
+            </div>` : '<p class="nb-sub">当前没有约定的开口时间，也没有暂存的话，她会按自然节奏观察与陪伴。</p>'}
+
+            <div class="nb-margin-notes">
+              <p>${escapeHTML(s.state.rhythm_reason || "尚未自主调整，使用默认节奏")} · 下次判断 ${timeShort(s.state.next_due)}${s.state.next_due ? "（" + soonText(s.state.next_due) + "）" : ""}</p>
+              <p>${s.state.next_task && s.state.window_end > Date.now() / 1000 ? "续行：" + escapeHTML(s.state.next_task) + " · 窗口至 " + timeText(s.state.window_end) : escapeHTML(s.state.continuation_status || "暂无短时续行安排")}</p>
+              ${s.state.rhythm_ignored_reason ? `<p>最近忽略的调频：${escapeHTML(s.state.rhythm_ignored_reason)}</p>` : ""}
+              ${s.state.speak_ignored_reason ? `<p>最近忽略的开口约定：${escapeHTML(s.state.speak_ignored_reason)}</p>` : ""}
+              ${(s.state.rhythm_history || []).length ? `<details class="work nb-subcard"><summary><span class="work-kind">历史</span><span class="work-title">最近节奏变化</span><span class="work-meta">${(s.state.rhythm_history || []).length} 条</span></summary><div class="work-detail"><div class="stack tight">${[...(s.state.rhythm_history || [])].reverse().map(item => `<p class="hint">${timeText(item.at)} · ${escapeHTML(item.minutes)} 分钟 · ${escapeHTML(item.reason)}</p>`).join("")}</div></div></details>` : ""}
+            </div>
+          </section>
+        </div>
+
+        <!-- 跨页 02：持续项目与后台任务 -->
+        <div class="nb-spread ${notebookSpread === "projects" ? "is-open" : "is-folded"}" data-spread-pane="projects">
+          <section class="nb-page nb-page-left" id="plan-projects">
+            <div class="nb-page-head">
+              <div>
+                <span class="nb-folio">PAGE 03 · 正在进行的长卷</span>
+                <h3>持续项目（${workingProjects.length} / 5）</h3>
+              </div>
+              <button id="add-project" class="btn-small btn-rose" type="button">+ 新建项目</button>
+            </div>
+            <div class="stack">
               ${workingProjects.map(project => `
-                <article class="project-board ${project.status === "paused" ? "is-paused" : ""}">
-                  <div class="project-board-head">
+                <article class="nb-project ${project.status === "paused" ? "is-paused" : ""}">
+                  <div class="nb-project-head">
                     <h4>${escapeHTML(project.title)}</h4>
                     <span class="pill ${project.status === "active" ? "ok" : "gold"}">${labels[project.status] || escapeHTML(project.status)}</span>
                   </div>
-                  <div class="project-fields">
+                  <div class="nb-project-grid">
                     ${[["目标", project.goal], ["实际进展", project.progress], ["下一步", project.next_step], ["作品位置", project.artifact]]
                       .filter(([, value]) => value)
-                      .map(([name, value]) => `<div class="project-field"><span>${name}</span><p>${escapeHTML(value)}</p></div>`).join("")}
+                      .map(([name, value]) => `<div class="nb-project-cell"><span>${name}</span><p>${escapeHTML(value)}</p></div>`).join("")}
                   </div>
-                  <p class="hint">最后推进 ${timeText(project.last_progress_at)} · 最近尝试 ${timeText(project.last_attempt_at)} · 失败 ${project.failure_count || 0}${project.last_error ? " · " + escapeHTML(project.last_error) : ""}${project.retry_after > Date.now() / 1000 ? " · 冷却至 " + timeText(project.retry_after) : ""}</p>
-                  ${project.compilation_status ? `<p class="hint">${escapeHTML(project.compilation_status)}</p>` : ""}
+                  <p class="nb-sub">最后推进 ${timeText(project.last_progress_at)} · 最近尝试 ${timeText(project.last_attempt_at)} · 失败 ${project.failure_count || 0}${project.last_error ? " · " + escapeHTML(project.last_error) : ""}${project.retry_after > Date.now() / 1000 ? " · 冷却至 " + timeText(project.retry_after) : ""}</p>
+                  ${project.compilation_status ? `<p class="nb-sub">${escapeHTML(project.compilation_status)}</p>` : ""}
                   <div class="row wrap">
                     ${project.status === "active" ? `<button class="btn-small btn-rose" data-project-run="${escapeHTML(project.id)}" type="button">安排推进</button>` : ""}
                     <button class="btn-small" data-project-edit="${escapeHTML(project.id)}" type="button">编辑</button>
@@ -211,143 +236,164 @@ function renderPlans() {
                     <span class="grow"></span>
                     <button class="btn-small btn-danger" data-project-delete="${escapeHTML(project.id)}" type="button">删除</button>
                   </div>
-                  ${(project.history || []).length ? `<details><summary class="hint">历史版本（${project.history.length}）</summary><div class="stack tight" style="margin-top:8px">${[...project.history].reverse().map(version => `<details><summary class="hint">${timeText(version.at)} · ${escapeHTML(version.title)}</summary><pre class="text-preview">${escapeHTML(JSON.stringify(version, null, 2))}</pre></details>`).join("")}</div></details>` : ""}
-                </article>`).join("") || '<p class="empty">暂无进行中或暂停的项目，点击右上角新建一个长期灵感吧。</p>'}
+                  ${(project.history || []).length ? `<details><summary class="nb-sub">历史版本（${project.history.length}）</summary><div class="stack tight" style="margin-top:8px">${[...project.history].reverse().map(version => `<details><summary class="nb-sub">${timeText(version.at)} · ${escapeHTML(version.title)}</summary><pre class="text-preview">${escapeHTML(JSON.stringify(version, null, 2))}</pre></details>`).join("")}</div></details>` : ""}
+                </article>`).join("") || '<p class="nb-empty">这一页还是空白。点右上角新建一个让她持续画下去的灵感吧。</p>'}
+              ${projectHistory.length ? `<details class="nb-subcard"><summary class="nb-sub">已归档项目（${projectHistory.length}）</summary><div class="stack tight" style="margin-top:10px">${projectHistory.map(project => `<details class="work"><summary><span class="work-title">${escapeHTML(project.title)}</span><span class="pill">${labels[project.status] || escapeHTML(project.status)}</span></summary><div class="work-detail stack"><p>${escapeHTML(project.goal || "")}</p><pre class="text-preview">${escapeHTML(project.progress || "暂无记录")}</pre>${project.artifact ? `<p class="hint">${escapeHTML(project.artifact)}</p>` : ""}<div class="actions"><button class="btn-small btn-danger" data-project-delete="${escapeHTML(project.id)}" type="button">删除记录</button></div></div></details>`).join("")}</div></details>` : ""}
             </div>
-            ${projectHistory.length ? `<details><summary class="hint">项目历史（${projectHistory.length}，不占栏位）</summary><div class="stack tight" style="margin-top:10px">${projectHistory.map(project => `<details class="work"><summary><span class="work-title">${escapeHTML(project.title)}</span><span class="pill">${labels[project.status] || escapeHTML(project.status)}</span></summary><div class="work-detail stack"><p>${escapeHTML(project.goal || "")}</p><pre class="text-preview">${escapeHTML(project.progress || "暂无记录")}</pre>${project.artifact ? `<p class="hint">${escapeHTML(project.artifact)}</p>` : ""}<div class="actions"><button class="btn-small btn-danger" data-project-delete="${escapeHTML(project.id)}" type="button">删除记录</button></div></div></details>`).join("")}</div></details>` : ""}
-          </div>
-        </section>
+          </section>
 
-        <section class="panel" id="plan-background">
-          <div class="panel-head">
-            <div><h2>后台长期任务</h2><p class="hint">后台分阶段推进；中断后等你核对，不会擅自重做。</p></div>
-            <button id="add-long-task" class="btn-small" type="button">+ 添加任务</button>
-          </div>
-          <div class="panel-body stack">
-            ${activeJobs.map(jobCard).join("") || '<p class="hint">暂无待执行的后台任务。</p>'}
-            ${finishedJobs.length ? `<details><summary class="hint">任务历史（${finishedJobs.length}）</summary><div class="stack tight" style="margin-top:10px">${finishedJobs.map(jobCard).join("")}</div></details>` : ""}
-          </div>
-        </section>
-      </div>
-
-      <div class="plans-col">
-        <section class="panel" id="plan-activity">
-          <div class="panel-head">
-            <div><h2>你的作息 · 24 小时声波</h2><p class="hint">仅统计出现时段，不看聊天内容；样本不足时绝不猜测。</p></div>
-            <div class="actions">
-              <span class="pill accent">${activityInfo.label}</span>
-              <button id="reset-activity" class="btn-small" type="button">清空</button>
+          <section class="nb-page nb-page-right" id="plan-background">
+            <div class="nb-page-head">
+              <div>
+                <span class="nb-folio">PAGE 04 · 案头长期工作与约定</span>
+                <h3>后台任务与日期约定</h3>
+              </div>
+              <button id="add-long-task" class="btn-small" type="button">+ 添加任务</button>
             </div>
-          </div>
-          <div class="panel-body stack">
-            <div class="hours" role="img" aria-label="按小时的活跃程度">${activityBars}</div>
-            <div class="hours-axis">${[0, 6, 12, 18, 23].map(hour => `<span style="left:${(((hour + 0.5) / 24) * 100).toFixed(2)}%">${String(hour).padStart(2, "0")}</span>`).join("")}</div>
-            <p class="hint">${activityInfo.summary}</p>
-            <label class="field"><span>你亲口说过的作息（留空仅看统计）</span>
+            <p class="nb-lead">后台任务分阶段推进，中断后等你核对，绝不擅自重做。</p>
+            <div class="stack">
+              ${activeJobs.map(jobCard).join("") || '<p class="nb-empty">暂无运行中的后台长期任务。</p>'}
+              ${finishedJobs.length ? `<details><summary class="nb-sub">已完成或取消的任务（${finishedJobs.length}）</summary><div class="stack tight" style="margin-top:10px">${finishedJobs.map(jobCard).join("")}</div></details>` : ""}
+            </div>
+
+            ${appointments.length ? `<div class="nb-divider"></div>
+            <section id="plan-appointments" class="stack tight">
+              <span class="nb-folio">APPOINTMENTS · 你们说好的日期</span>
+              ${appointments.map(item => `
+                <div class="nb-slip">
+                  <div class="row wrap" style="justify-content:space-between">
+                    <strong>${escapeHTML(item.title)}</strong>
+                    <span class="pill ${item.status === "pending" ? "accent" : ""}">${({ pending: "待发生", resolved: "已了结", cancelled: "已取消" })[item.status] || escapeHTML(item.status)}</span>
+                  </div>
+                  <div class="nb-sub">${timeText(item.due_at)}${item.result ? " · " + escapeHTML(item.result) : ""}</div>
+                  ${item.status === "pending" ? `<div class="actions" style="margin-top:6px">
+                    <button data-appointment="${escapeHTML(item.id)}" data-status="resolved" class="btn-small" type="button">了结</button>
+                    <button data-appointment="${escapeHTML(item.id)}" data-status="cancelled" class="btn-small" type="button">取消</button>
+                  </div>` : ""}
+                </div>`).join("")}
+            </section>` : ""}
+          </section>
+        </div>
+
+        <!-- 跨页 03：关于你的便签墙（整张跨页直接摊开 + 内部限高滚动） -->
+        <div class="nb-spread nb-spread-full ${notebookSpread === "notes" ? "is-open" : "is-folded"}" data-spread-pane="notes">
+          <section class="nb-page nb-page-wide" id="plan-notes">
+            <div class="nb-page-head">
+              <div>
+                <span class="nb-folio">PAGE 05–06 · SCRAPBOOK OF YOU</span>
+                <h3>关于你的便签墙</h3>
+                <p class="nb-lead">她只有在聊天里真的听到你的<strong>互动偏好</strong>与<strong>事实</strong>才会记下，保留原话，绝不编造。</p>
+              </div>
+              <div class="actions">
+                <span class="pill">共 ${allNotes.length} 条${pendingCount ? ` · ${pendingCount} 条待确认` : ""}</span>
+                <button id="add-note" class="btn-small btn-rose" type="button">+ 贴一条</button>
+              </div>
+            </div>
+            <div id="notes-wall-body">
+              ${allNotes.length ? `<div class="nb-filter-row" role="group" aria-label="按记录类型筛选">
+                ${[["all", `全部 ${allNotes.length}`], ["preference", "偏好"], ["fact", "事实与爱好"], ...(pendingCount ? [["pending", `待确认 ${pendingCount}`]] : [])]
+                  .map(([id, text]) => `<button type="button" class="chip ${notesFilter === id ? "active" : ""}" data-note-filter="${id}">${text}</button>`).join("")}
+              </div>` : ""}
+              <div class="sticky-notes-wall nb-scrapbook-grid">
+                ${notes.map(([key, note]) => {
+                  const kindLabel = note.kind === "preference" ? "偏好" : note.kind === "interest" ? "爱好" : "事实";
+                  const stale = note.kind === "preference" && !note.pinned && note.updated_at && Date.now() / 1000 - note.updated_at > (settings.preference_stale_days || 90) * 86400;
+                  return `
+                  <article class="nb-sticky ${note.kind === "preference" ? "is-pref" : ""} ${note.pinned ? "is-pinned" : ""}">
+                    <div class="item-title">
+                      <span class="pill ${note.kind === "fact" ? "" : "accent"}">${kindLabel}</span>
+                      <span>${escapeHTML(key)}</span>
+                      ${note.confirmed ? "" : '<span class="pill warn">未确认</span>'}
+                      ${note.pinned ? '<span class="pill gold">固定</span>' : ""}
+                      ${stale ? '<span class="pill warn">较久未更新</span>' : ""}
+                      ${note.source === "manual" ? '<span class="pill">手动记录</span>' : ""}
+                    </div>
+                    <div class="nb-sticky-val">${escapeHTML(note.value)}</div>
+                    <div class="nb-sub">${note.evidence === "用户手动添加" ? "手动添加" : "原话：" + escapeHTML(note.evidence || "")} · 更新 ${note.updated_at ? timeText(note.updated_at) : "未知"}${note.confirmed && note.confirmed_at ? " · 确认于 " + timeText(note.confirmed_at) : ""}${note.previous ? " · 之前是：" + escapeHTML(clipText(note.previous, 40)) : ""}</div>
+                    <div class="actions">
+                      ${note.confirmed ? "" : `<button data-note-confirm="${escapeHTML(key)}" class="btn-small btn-rose" type="button">确认</button>`}
+                      <button data-note-pin="${escapeHTML(key)}" data-pinned="${note.pinned ? "1" : "0"}" class="btn-small" type="button">${note.pinned ? "取消固定" : "固定"}</button>
+                      <button data-note-edit="${escapeHTML(key)}" class="btn-small" type="button">修改</button>
+                      <button data-note-delete="${escapeHTML(key)}" class="btn-small btn-danger" type="button">删除</button>
+                    </div>
+                  </article>`;
+                }).join("") || '<p class="nb-empty">还没有记录。她只有在聊天里真的听到关于你的事才会写下来，不会自己编。</p>'}
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- 跨页 04：24h 作息声波与高级条件 -->
+        <div class="nb-spread ${notebookSpread === "rhythm" ? "is-open" : "is-folded"}" data-spread-pane="rhythm">
+          <section class="nb-page nb-page-left" id="plan-activity">
+            <div class="nb-page-head">
+              <div>
+                <span class="nb-folio">PAGE 07 · 24-HOUR PULSE</span>
+                <h3>你的作息 · 24 小时声波</h3>
+              </div>
+              <div class="actions">
+                <span class="pill accent">${activityInfo.label}</span>
+                <button id="reset-activity" class="btn-small" type="button">清空</button>
+              </div>
+            </div>
+            <p class="nb-lead">仅统计你平时说话的时段，不看聊天内容；样本不足时绝不臆测。</p>
+            <div class="nb-chart-box">
+              <div class="hours" role="img" aria-label="按小时的活跃程度">${activityBars}</div>
+              <div class="hours-axis">${[0, 6, 12, 18, 23].map(hour => `<span style="left:${(((hour + 0.5) / 24) * 100).toFixed(2)}%">${String(hour).padStart(2, "0")}</span>`).join("")}</div>
+            </div>
+            <p class="nb-sub">${activityInfo.summary}</p>
+            <label class="field nb-field">
+              <span>你亲口说过的作息（留空仅看统计）</span>
               <div class="row">
                 <input id="activity-note" class="grow" type="text" maxlength="160" value="${escapeHTML(activityInfo.note)}" placeholder="例如：通常凌晨一点睡，七点起" />
-                <button id="save-activity-note" class="btn-small btn-primary" type="button">保存</button>
+                <button id="save-activity-note" class="btn-small btn-rose" type="button">保存</button>
               </div>
             </label>
-          </div>
-        </section>
+          </section>
 
-        ${appointments.length ? `<section class="panel" id="plan-appointments">
-          <div class="panel-head"><div><h2>你们的约定</h2><p class="hint">只记你亲口说过的日期与事件。</p></div></div>
-          <div class="list">${appointments.map(item => `
-            <div class="item">
-              <div class="grow">
-                <div class="item-title">${escapeHTML(item.title)}<span class="pill ${item.status === "pending" ? "accent" : ""}">${({ pending: "待发生", resolved: "已了结", cancelled: "已取消" })[item.status] || escapeHTML(item.status)}</span></div>
-                <div class="item-sub">${timeText(item.due_at)}${item.result ? " · " + escapeHTML(item.result) : ""}</div>
+          <section class="nb-page nb-page-right">
+            <div class="nb-page-head">
+              <div>
+                <span class="nb-folio">PAGE 08 · CONDITION RULES</span>
+                <h3>待办条件与断点记录</h3>
               </div>
-              ${item.status === "pending" ? `<div class="actions">
-                <button data-appointment="${escapeHTML(item.id)}" data-status="resolved" class="btn-small" type="button">了结</button>
-                <button data-appointment="${escapeHTML(item.id)}" data-status="cancelled" class="btn-small" type="button">取消</button>
-              </div>` : ""}
-            </div>`).join("")}</div>
-        </section>` : ""}
-
-        <section class="panel ${isNotesCollapsed ? "is-collapsed" : ""}" id="plan-notes">
-          <div class="panel-head notes-head">
-            <div><h2>关于你的便签墙</h2><p class="hint">自动记下你明确说过的<strong>互动偏好</strong>与<strong>事实</strong>，并保留原话。</p></div>
-            <div class="actions">
-              <span class="pill">共 ${allNotes.length} 条${pendingCount ? ` · ${pendingCount} 条待确认` : ""}</span>
-              <button id="toggle-notes-wall" class="btn-small" type="button" aria-expanded="${!isNotesCollapsed}" aria-controls="notes-wall-body">${isNotesCollapsed ? "展开" : "收起"}</button>
-              <button id="add-note" class="btn-small btn-primary" type="button">+ 贴一条</button>
+              <span class="pill">${(s.state.condition_observations || []).length} 条观察</span>
             </div>
-          </div>
-          <div id="notes-wall-body" class="notes-collapsible-body"${isNotesCollapsed ? " hidden" : ""}>
-            ${allNotes.length ? `<div class="notes-filter-bar" role="group" aria-label="按记录类型筛选">
-              ${[["all", `全部 ${allNotes.length}`], ["preference", "偏好"], ["fact", "事实与爱好"], ...(pendingCount ? [["pending", `待确认 ${pendingCount}`]] : [])]
-                .map(([id, text]) => `<button type="button" class="chip ${notesFilter === id ? "active" : ""}" data-note-filter="${id}">${text}</button>`).join("")}
-            </div>` : ""}
-            <div class="sticky-notes-wall">
-              ${notes.map(([key, note]) => {
-                const kindLabel = note.kind === "preference" ? "偏好" : note.kind === "interest" ? "爱好" : "事实";
-                const stale = note.kind === "preference" && !note.pinned && note.updated_at && Date.now() / 1000 - note.updated_at > (settings.preference_stale_days || 90) * 86400;
-                return `
-                <article class="sticky-note ${note.kind === "preference" ? "is-pref" : ""} ${note.pinned ? "is-pinned" : ""}">
-                  <div class="item-title">
-                    <span class="pill ${note.kind === "fact" ? "" : "accent"}">${kindLabel}</span>
-                    <span>${escapeHTML(key)}</span>
-                    ${note.confirmed ? "" : '<span class="pill warn">未确认</span>'}
-                    ${note.pinned ? '<span class="pill gold">固定</span>' : ""}
-                    ${stale ? '<span class="pill warn">较久未更新</span>' : ""}
-                    ${note.source === "manual" ? '<span class="pill">手动记录</span>' : ""}
-                  </div>
-                  <div class="sticky-note-val">${escapeHTML(note.value)}</div>
-                  <div class="item-sub">${note.evidence === "用户手动添加" ? "手动添加" : "原话：" + escapeHTML(note.evidence || "")} · 更新 ${note.updated_at ? timeText(note.updated_at) : "未知"}${note.confirmed && note.confirmed_at ? " · 确认于 " + timeText(note.confirmed_at) : ""}${note.previous ? " · 之前是：" + escapeHTML(clipText(note.previous, 40)) : ""}</div>
-                  <div class="actions">
-                    ${note.confirmed ? "" : `<button data-note-confirm="${escapeHTML(key)}" class="btn-small btn-rose" type="button">确认</button>`}
-                    <button data-note-pin="${escapeHTML(key)}" data-pinned="${note.pinned ? "1" : "0"}" class="btn-small" type="button">${note.pinned ? "取消固定" : "固定"}</button>
-                    <button data-note-edit="${escapeHTML(key)}" class="btn-small" type="button">修改</button>
-                    <button data-note-delete="${escapeHTML(key)}" class="btn-small btn-danger" type="button">删除</button>
-                  </div>
-                </article>`;
-              }).join("") || '<p class="empty">还没有记录。她只有在聊天里真的听到关于你的事才会写下来，不会自己编。</p>'}
+            <p class="nb-lead">支持服务、文件与已批准的只读工具查询；没有结果时保持未知。</p>
+            <div class="stack">
+              ${(s.state.condition_observations || []).map(item => `<p class="nb-sub mono">${escapeHTML(item.label || item.id)} · ${timeText(item.checked_at)} · ${escapeHTML(item.status)}${item.changed ? " · 有变化" : ""} · ${escapeHTML(typeof item.detail === "string" ? item.detail : JSON.stringify(item.detail))}</p>`).join("")}
+              <textarea id="conditions-editor" class="nb-code-area" aria-label="条件描述 JSON">${escapeHTML(JSON.stringify(s.state.conditions || [], null, 2))}</textarea>
+              <div class="actions"><button id="save-conditions" class="btn-small btn-rose" type="button">保存条件 JSON</button></div>
+              ${cancelled.length || checkpoints.length ? `<div class="nb-divider"></div>
+              <details class="nb-subcard">
+                <summary class="nb-sub">断点与已取消历史（${checkpoints.length} 断点 · ${cancelled.length} 取消）</summary>
+                <div class="stack tight" style="margin-top:8px">
+                  ${checkpoints.map(item => `<p class="nb-sub">${escapeHTML(item.task)} · ${item.pending ? "未完成，保留断点" : "已核验完成"} · ${timeText(item.updated_at)}</p>`).join("")}
+                  ${cancelled.map(item => `<p class="nb-sub">${timeText(item.at)} · 已取消：${escapeHTML(item.text)}（不会自动恢复）</p>`).join("")}
+                </div>
+              </details>` : ""}
             </div>
-          </div>
-        </section>
-
-        <details class="panel">
-          <summary><span>高级 · 待办条件 JSON</span><span class="hint">${(s.state.condition_observations || []).length} 条观察</span></summary>
-          <div class="panel-body stack">
-            <p class="hint">支持服务、文件与已批准的只读工具查询；没有结果时保持未知。</p>
-            ${(s.state.condition_observations || []).map(item => `<p class="hint mono">${escapeHTML(item.label || item.id)} · ${timeText(item.checked_at)} · ${escapeHTML(item.status)}${item.changed ? " · 有变化" : ""} · ${escapeHTML(typeof item.detail === "string" ? item.detail : JSON.stringify(item.detail))}</p>`).join("")}
-            <textarea id="conditions-editor" aria-label="条件描述 JSON">${escapeHTML(JSON.stringify(s.state.conditions || [], null, 2))}</textarea>
-            <div class="actions"><button id="save-conditions" class="btn-small btn-primary" type="button">保存条件 JSON</button></div>
-          </div>
-        </details>
-
-        ${cancelled.length || checkpoints.length ? `<details class="panel">
-          <summary><span>断点与已取消历史</span><span class="hint">${checkpoints.length} 断点 · ${cancelled.length} 取消</span></summary>
-          <div class="panel-body stack tight">
-            ${checkpoints.map(item => `<p class="hint">${escapeHTML(item.task)} · ${item.pending ? "未完成，保留断点" : "已核验完成"} · ${timeText(item.updated_at)}</p>`).join("")}
-            ${cancelled.map(item => `<p class="hint">${timeText(item.at)} · 已取消：${escapeHTML(item.text)}（不会自动恢复）</p>`).join("")}
-          </div>
-        </details>` : ""}
+          </section>
+        </div>
       </div>
     </div>
   `;
 
-  host.querySelectorAll("[data-note-filter]").forEach(button => {
-    button.onclick = () => { notesFilter = button.dataset.noteFilter; notesCollapsed = false; renderPlans(); };
+  host.querySelectorAll("[data-nb-spread]").forEach(btn => {
+    btn.onclick = () => {
+      notebookSpread = btn.dataset.nbSpread;
+      host.querySelectorAll("[data-nb-spread]").forEach(b => b.classList.toggle("is-active", b === btn));
+      host.querySelectorAll("[data-spread-pane]").forEach(pane => {
+        const active = pane.dataset.spreadPane === notebookSpread;
+        pane.classList.toggle("is-open", active);
+        pane.classList.toggle("is-folded", !active);
+      });
+    };
   });
-  const toggleNotesBtn = $("toggle-notes-wall");
-  if (toggleNotesBtn) {
-    toggleNotesBtn.onclick = () => {
-      notesCollapsed = !isNotesCollapsed;
-      renderPlans();
-    };
-  }
-  const notesHead = host.querySelector("#plan-notes .notes-head");
-  if (notesHead) {
-    notesHead.onclick = (event) => {
-      if (event.target.closest("button")) return;
-      notesCollapsed = !isNotesCollapsed;
-      renderPlans();
-    };
-  }
+
+  host.querySelectorAll("[data-note-filter]").forEach(button => {
+    button.onclick = () => { notesFilter = button.dataset.noteFilter; notebookSpread = "notes"; renderPlans(); };
+  });
   $("plan-editor").oninput = () => { planDrafts.add("plan"); planDirty = true; };
   $("add-long-task").onclick = async () => {
     const title = await pagePrompt("长期任务标题"); if (!title?.trim()) return;
