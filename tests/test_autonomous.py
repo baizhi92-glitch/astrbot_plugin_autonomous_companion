@@ -312,18 +312,40 @@ def test_compile_chapters_orders_deduplicates_and_rejects_conflicts(
         compiled_work.compile_chapters(state, "session", "短篇", ["one", "three"])
 
 
-def test_compile_mixed_manuscript_keeps_draft_and_requires_version_selection(tmp_path, monkeypatch):
+def test_compile_mixed_manuscript_keeps_draft_and_requires_version_selection(
+    tmp_path, monkeypatch
+):
     from data.plugins.astrbot_plugin_autonomous_companion import compiled_work
 
     monkeypatch.setattr(compiled_work.StarTools, "get_data_dir", lambda _: tmp_path)
-    state = {"work_library": [
-        {"id": "draft", "kind": "text", "title": "长篇", "status": "drafting", "inline_content": "长篇\n\n# 长篇\n\n## 第一节 出发\n原文一\n\n## 第二节 路上\n原文二"},
-        {"id": "old", "kind": "text", "title": "长篇", "inline_content": "## 第二节 路上\n另一版本"},
-        {"id": "three", "kind": "text", "title": "长篇·第三章 抵达", "inline_content": "原文三"},
-    ]}
+    state = {
+        "work_library": [
+            {
+                "id": "draft",
+                "kind": "text",
+                "title": "长篇",
+                "status": "drafting",
+                "inline_content": "长篇\n\n# 长篇\n\n## 第一节 出发\n原文一\n\n## 第二节 路上\n原文二",
+            },
+            {
+                "id": "old",
+                "kind": "text",
+                "title": "长篇",
+                "inline_content": "## 第二节 路上\n另一版本",
+            },
+            {
+                "id": "three",
+                "kind": "text",
+                "title": "长篇·第三章 抵达",
+                "inline_content": "原文三",
+            },
+        ]
+    }
     with pytest.raises(ValueError, match="不同版本"):
         compiled_work.compile_chapters(state, "session", "长篇")
-    receipt = compiled_work.compile_chapters(state, "session", "长篇", ["draft", "three"])
+    receipt = compiled_work.compile_chapters(
+        state, "session", "长篇", ["draft", "three"]
+    )
     text = Path(receipt["path"]).read_text(encoding="utf-8")
     assert receipt["chapters"] == 3
     assert text.index("原文一") < text.index("原文二") < text.index("原文三")
@@ -332,15 +354,43 @@ def test_compile_mixed_manuscript_keeps_draft_and_requires_version_selection(tmp
 
 
 def test_reconcile_only_exact_saved_chapters(tmp_path):
-    from data.plugins.astrbot_plugin_autonomous_companion.checkpoint import reconcile_saved_chapters
+    from data.plugins.astrbot_plugin_autonomous_companion.checkpoint import (
+        reconcile_saved_chapters,
+    )
 
     path = tmp_path / "novel.md"
     path.write_text("正文", encoding="utf-8")
     title = "长篇·第四章 最后一页"
-    receipt = {"tool": "autonomous_save_work", "status": "observed", "result": json.dumps({"saved": True, "work_id": "four", "path": str(path), "title": title})}
-    tasks = ["保存第四章草稿", "保存第五章草稿", "保存《别的作品·第四章》草稿", "保存第四章草稿并发送"]
-    records = {task: {"task": task, "cid": "cid", "pending": True, "receipts": [receipt]} for task in tasks}
-    state = {"execution_checkpoints": records, "future_task": tasks[0], "work_library": [{"id": "four", "title": title, "kind": "text", "path": str(path), "producer": "autonomous_save_work"}]}
+    receipt = {
+        "tool": "autonomous_save_work",
+        "status": "observed",
+        "result": json.dumps(
+            {"saved": True, "work_id": "four", "path": str(path), "title": title}
+        ),
+    }
+    tasks = [
+        "保存第四章草稿",
+        "保存第五章草稿",
+        "保存《别的作品·第四章》草稿",
+        "保存第四章草稿并发送",
+    ]
+    records = {
+        task: {"task": task, "cid": "cid", "pending": True, "receipts": [receipt]}
+        for task in tasks
+    }
+    state = {
+        "execution_checkpoints": records,
+        "future_task": tasks[0],
+        "work_library": [
+            {
+                "id": "four",
+                "title": title,
+                "kind": "text",
+                "path": str(path),
+                "producer": "autonomous_save_work",
+            }
+        ],
+    }
     assert reconcile_saved_chapters(state, "other") == []
     assert reconcile_saved_chapters(state, "cid") == tasks[:1]
     assert state["future_task"] == ""
@@ -356,29 +406,46 @@ async def test_save_only_round_rejects_wrong_chapter_before_touching_files():
     event.owner = plugin
     event.checkpoint_task = "保存第四章草稿"
     wrapped = module.BudgetTool(module.SaveWorkTool(event), event)
-    replies = [reply async for reply in wrapped.call(None, title="长篇·第五章 新章", content="正文", mode="draft")]
+    replies = [
+        reply
+        async for reply in wrapped.call(
+            None, title="长篇·第五章 新章", content="正文", mode="draft"
+        )
+    ]
     assert json.loads(replies[0])["saved"] is False
     assert not state.get("saved_works")
 
 
 @pytest.mark.asyncio
-async def test_save_work_cannot_overwrite_manuscript_with_new_chapter(tmp_path, monkeypatch):
+async def test_save_work_cannot_overwrite_manuscript_with_new_chapter(
+    tmp_path, monkeypatch
+):
     from data.plugins.astrbot_plugin_autonomous_companion import works
 
     plugin, _, event = make_plugin()
     event.owner = plugin
     monkeypatch.setattr(works.StarTools, "get_data_dir", lambda _: tmp_path)
     tool = works.SaveWorkTool(event)
-    saved = json.loads(await tool.call(None, title="长篇", content="## 第一节\n原文", mode="draft"))
+    saved = json.loads(
+        await tool.call(None, title="长篇", content="## 第一节\n原文", mode="draft")
+    )
     original = Path(saved["path"]).read_bytes()
     for mode in ("draft", "final"):
         with pytest.raises(ValueError, match="不同章节"):
-            await tool.call(None, title="长篇·第二章 新章", content="新章", mode=mode, work_id=saved["work_id"])
+            await tool.call(
+                None,
+                title="长篇·第二章 新章",
+                content="新章",
+                mode=mode,
+                work_id=saved["work_id"],
+            )
     assert Path(saved["path"]).read_bytes() == original
 
 
 @pytest.mark.asyncio
-async def test_finalizing_chapters_automatically_updates_one_visible_collection(tmp_path, monkeypatch):
+async def test_finalizing_chapters_automatically_updates_one_visible_collection(
+    tmp_path, monkeypatch
+):
     from data.plugins.astrbot_plugin_autonomous_companion import works
 
     plugin, state, event = make_plugin()
@@ -386,19 +453,33 @@ async def test_finalizing_chapters_automatically_updates_one_visible_collection(
     monkeypatch.setattr(works.StarTools, "get_data_dir", lambda _: tmp_path)
     tool = works.SaveWorkTool(event)
     one = json.loads(await tool.call(None, title="长篇·第一章 起点", content="原文一"))
-    three = json.loads(await tool.call(None, title="长篇·第三章 路上", content="原文三", mode="draft"))
+    three = json.loads(
+        await tool.call(None, title="长篇·第三章 路上", content="原文三", mode="draft")
+    )
     assert not any(row.get("compilation") for row in state["work_library"])
     two = json.loads(await tool.call(None, title="长篇·第二章 出发", content="原文二"))
-    first = next(row for row in state["work_library"] if row.get("finished_chapter_collection"))
+    first = next(
+        row for row in state["work_library"] if row.get("finished_chapter_collection")
+    )
     assert first["chapter_count"] == 2
     assert first["status"] != "finished"
     assert "原文三" not in Path(first["path"]).read_text(encoding="utf-8")
     assert "id:" + three["work_id"] not in state["library_archived"]
-    await tool.call(None, title="长篇·第三章 路上", content="原文三", work_id=three["work_id"])
-    visible = [row for row in state["work_library"] if "id:" + row["id"] not in state["library_archived"]]
+    await tool.call(
+        None, title="长篇·第三章 路上", content="原文三", work_id=three["work_id"]
+    )
+    visible = [
+        row
+        for row in state["work_library"]
+        if "id:" + row["id"] not in state["library_archived"]
+    ]
     assert len(visible) == 1
     assert visible[0]["chapter_count"] == 3
-    assert set(visible[0]["chapter_ids"]) == {one["work_id"], two["work_id"], three["work_id"]}
+    assert set(visible[0]["chapter_ids"]) == {
+        one["work_id"],
+        two["work_id"],
+        three["work_id"],
+    }
     assert all(Path(row["path"]).is_file() for row in (one, two, three, first))
 
 
@@ -502,6 +583,7 @@ async def test_morning_proactive_round_marks_last_night_as_history(monkeypatch):
         assert "距今 10 小时 56 分钟，不是今天的消息" in call.kwargs["prompt"]
         assert "新的主动轮，不在旧续行窗口内" in call.kwargs["prompt"]
         assert "不要继续假装见面、出门、一起点餐" in call.kwargs["system_prompt"]
+        assert module.AUTONOMOUS_DIALOGUE_PROMPT in call.kwargs["system_prompt"]
     event.send.assert_not_awaited()
 
 
@@ -1844,7 +1926,10 @@ def test_creation_and_local_work_tools_do_not_require_companion():
     plugin, _, event = make_plugin()
     assert SaveWorkTool(event).name == "autonomous_save_work"
     assert "本地作品库" in module.DECISION_PROMPT
-    assert "不要预设题材、类型、叙述人称、文体、篇幅、情绪色调或固定文风" in module.ACTION_PROMPT
+    assert (
+        "不要预设题材、类型、叙述人称、文体、篇幅、情绪色调或固定文风"
+        in module.ACTION_PROMPT
+    )
     assert "质量优先于凑字数" in module.ACTION_PROMPT
 
 
@@ -4767,36 +4852,60 @@ async def test_autonomous_save_respects_silence_and_explicit_sharing(
         completion_text=json.dumps({"action": "tools", "task": task})
     )
     if task == "保存第四章草稿":
-        contract = {"mode": "action", "steps": [{
-            "goal": "读取原文", "tools": ["autonomous_read_file"],
-            "accept": "observed", "criterion": "读取第四章",
-        }]}
+        contract = {
+            "mode": "action",
+            "steps": [
+                {
+                    "goal": "读取原文",
+                    "tools": ["autonomous_read_file"],
+                    "accept": "observed",
+                    "criterion": "读取第四章",
+                }
+            ],
+        }
         state["execution_checkpoint"] = {
-            "task": task, "cid": event.cid, "pending": True, "contract": contract,
+            "task": task,
+            "cid": event.cid,
+            "pending": True,
+            "contract": contract,
         }
 
     async def execute(**kwargs):
-        event.action_receipts.extend([
-            {"tool": "list_models", "status": "unverified", "result": "models"},
-            {"tool": "autonomous_save_work", "status": "observed", "result": '{"saved":true}'},
-        ])
-        return SimpleNamespace(completion_text=json.dumps({"message": message, "summary": "已保存草稿"}))
+        event.action_receipts.extend(
+            [
+                {"tool": "list_models", "status": "unverified", "result": "models"},
+                {
+                    "tool": "autonomous_save_work",
+                    "status": "observed",
+                    "result": '{"saved":true}',
+                },
+            ]
+        )
+        return SimpleNamespace(
+            completion_text=json.dumps({"message": message, "summary": "已保存草稿"})
+        )
 
     plugin.context.tool_loop_agent.side_effect = execute
     await plugin.turn(event.unified_msg_origin)
     assert event.send.await_count == int(expect_send)
     if message and expect_send:
         assert event.send.call_args.args[0].get_plain_text() == message
-    assert plugin.context.llm_generate.await_count == int(not manual and task != "保存第四章草稿")
+    assert plugin.context.llm_generate.await_count == int(
+        not manual and task != "保存第四章草稿"
+    )
 
 
 @pytest.mark.asyncio
 async def test_autonomous_save_tool_notices_stay_private():
     plugin, _, event = make_plugin()
-    plugin.context.get_config = lambda *_: {"provider_settings": {"show_tool_call_result": True}}
+    plugin.context.get_config = lambda *_: {
+        "provider_settings": {"show_tool_call_result": True}
+    }
     plugin.deliver = AsyncMock()
     await plugin.tool_notice(event, "autonomous_save_work", "开始调用")
-    await plugin.tool_notice(event, "autonomous_save_work", "返回结果", "stored locally")
+    await plugin.tool_notice(
+        event, "autonomous_save_work", "返回结果", "stored locally"
+    )
     event.checkpoint_task = "保存第四章草稿"
     await plugin.tool_notice(event, "list_models", "开始调用")
     plugin.deliver.assert_not_awaited()
@@ -5327,25 +5436,15 @@ def test_default_prompts_encourage_real_tool_use_without_flattery():
     from data.plugins.astrbot_plugin_autonomous_companion import planning
 
     text = module.DECISION_PROMPT
-    # 有具体的事就动手，不用等人开口、也不必先取得同意。
-    assert "查、跑、做、验" in text and "不必先取得同意" in text
-    # 但不是"讨好主人"：允许分歧，也允许带着情绪做事。
-    assert "不是为了讨好谁" in text and "意见不同" in text
-    # 也不许为了用而用：每次调用要有具体目的。
-    assert "不是为了用而用" in text and "说不出要做成什么就别调" in text
-    # 沉默是正常选项，不能被挤成"必须开口"。
-    assert "silent 是正常选项" in text
-    # 沉默的理由要写全：情绪 + 他在忙，不能只有"没内容"。
-    assert "沉默可以是情绪" in text and "沉默也可以是替他想" in text
-    assert '按"忙"处理' in text and "别翻旧账" in text
-    # 但连续主动是插件自带的，不能被写成"攒着等回来"。
+    # Preserve initiative while grounding it in purpose, scope and actual context.
+    assert "在已授权的范围内使用本轮工具" in text
+    assert "不是为了用而用" in text
+    assert "没合适的话可以沉默" in text
+    assert "未回复只说明还没有新的回应" in text
+    assert "不必给沉默编一段情绪" in text
     assert "仍然可以按窗口继续主动" in text
     assert "不要为了等他回应而加密频率" in text
-    # 也别把"分享"只停在嘴上：能做出成品给他的工具要真用起来，但要有由头。
-    assert "分享（画、歌、图）不是日常动作" in text
-    assert "说不出由头就不发" in text
-    assert "比空口说" not in text
-    assert "说不出由头就不发" in text
+    assert "只想后台创作时填 notify=false" in text
     # 同一件事不换个说法再讲一遍（凌晨那次连着两条几乎一样的叫起床）。
     assert "同一句嘱咐说过一遍就够了" in text
     # 点歌是最容易变成刷屏的分享：一天一首、不重复、不连发。
@@ -5357,16 +5456,21 @@ def test_default_prompts_encourage_real_tool_use_without_flattery():
     # 计划阶段也别把能做的活只写成设想，但同样不许空转。
     assert "本轮就动手做" in planning.PLANNING_PROMPT
     assert "没有实际推进就不要为了填满一轮而调用" in planning.PLANNING_PROMPT
-    assert "长篇、连载或跨多轮的长期创作前，先建立可保存的大纲" in planning.PLANNING_PROMPT
+    assert "可先用片段试写" in planning.PLANNING_PROMPT
     assert "不需要等用户明确要求" in planning.PLANNING_PROMPT
     assert "每个阶段都应服务于整体故事，最终按计划收束" in planning.PLANNING_PROMPT
     assert "整部作品保持 active" in planning.PLANNING_PROMPT
-    assert "结局条件未满足前不可把整部作品标为完成" in module.DECISION_PROMPT
-    assert "保存作品不代表必须发送" in module.DECISION_PROMPT
+    assert "有意留白或开放结尾也可以成立" in planning.PLANNING_PROMPT
+    assert "是否分享另外判断" in module.DECISION_PROMPT
     assert "保存不等于必须发送" in planning.PLANNING_PROMPT
-    assert "不要预设题材、类型、叙述人称、文体、篇幅、情绪色调或固定文风" in module.ACTION_PROMPT
+    assert (
+        "不要预设题材、类型、叙述人称、文体、篇幅、情绪色调或固定文风"
+        in module.ACTION_PROMPT
+    )
     assert "质量优先于凑字数" in module.ACTION_PROMPT
-    assert "没有默认文风、题材、叙事人称、情绪基调或固定体裁" in planning.PLANNING_PROMPT
+    assert (
+        "没有默认文风、题材、叙事人称、情绪基调或固定体裁" in planning.PLANNING_PROMPT
+    )
 
 
 def test_silence_and_continuation_semantics_are_spelled_out():
@@ -5384,9 +5488,8 @@ def test_silence_and_continuation_semantics_are_spelled_out():
     # 连续发送：一条一件事、他回话就停、别把心事压成一大块。
     assert "一条只装一件事" in action
     assert "立刻停下来接他的话" in action
-    assert "给你把一件事分几拍说完" in action
-    # 但也要说清什么时候值得连着发，不能只写"别发"。
-    assert "值得连着发的情形" in action
+    assert "续行留给真正还有后续的事" in action
+    assert "别预先规定要发几条" in action
     assert "不值得的情形" in action
     assert "换个角度说同一件事不算新东西" in action
     # 决策层也要知道：他在的时候不按原计划念稿。
@@ -6512,7 +6615,10 @@ def test_prompts_forbid_invented_firsthand_experience():
     assert "旧对白里的人物动作和场景不是现在的事实" in action
     # 没人格生活设定的 bot 不能被这条放开成"现场编一套"
     assert "别自己造一套身世和日常" in action
-    assert "别凭空长出一套身世和日常来" in module.DECISION_PROMPT
+    assert (
+        "现实对话里的身份、住处、家人和经历以已有设定与当下事实为准"
+        in module.DECISION_PROMPT
+    )
     # 旧的"不要编造真实生活体验"和新规则打架，会把她自己的日子也一起禁掉
     assert "不要编造看过画面或真实生活体验" not in action
 

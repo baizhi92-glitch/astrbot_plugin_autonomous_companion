@@ -13,9 +13,24 @@ test("index.html declares every load-time bound id", () => {
   const html = fs.readFileSync(path.join(PAGE, "index.html"), "utf8");
   const app = fs.readFileSync(path.join(PAGE, "app.js"), "utf8");
   const dialogs = fs.readFileSync(path.join(PAGE, "dialogs.js"), "utf8");
+  const dynamicInApp = new Set([
+    "plan-editor",
+    "go-setup-btn",
+    "go-works-btn",
+    "stage-run-now",
+    "stage-open-plans",
+    "stage-open-works",
+    "stage-open-activity",
+    "settings-sticky-bar",
+    "settings-sticky-status",
+    "settings-search-count",
+    "settings-search",
+    "settings-expand-all",
+    "settings-collapse-all",
+    "settings-sec-setup",
+  ]);
   const bound = [...new Set([...(app + "\n" + dialogs).matchAll(/\$\("([a-z-]+)"\)/gi)].map(m => m[1]))]
-    // plan-editor is created by renderPlans and only touched later in app.js.
-    .filter(id => id !== "plan-editor");
+    .filter(id => !dynamicInApp.has(id));
   assert.ok(bound.length >= 10, "should find bound ids");
   const missing = bound.filter(id => !html.includes(`id="${id}"`));
   assert.deepEqual(missing, [], "every load-time $('id') must exist in html");
@@ -26,7 +41,10 @@ test("dynamic render templates declare the ids they bind", () => {
   const dynamic = ["plan-editor", "add-long-task", "save-plan", "cancel-plan",
     "preview-plan", "add-project", "rhythm-reset", "conditions-editor",
     "save-conditions", "filter-companion", "sync-companion", "rescan-works",
-    "toggle-archived", "add-text-work", "compile-works"];
+    "toggle-archived", "add-text-work", "compile-works",
+    "settings-sticky-bar", "settings-sticky-status", "settings-search-count",
+    "settings-search", "settings-expand-all", "settings-collapse-all", "settings-sec-setup",
+    "works-outbox-panel", "works-outbox-backdrop"];
   const templates = ["app.js", "plans.js", "library.js"].map(f =>
     fs.readFileSync(path.join(PAGE, f), "utf8")
   ).join("\n");
@@ -71,20 +89,17 @@ test("multi-line controls are not forced to the single-line control height", () 
   assert.match(css, /details\.work:not\(\[open\]\) > \*:not\(summary\)[\s\S]{0,120}display:\s*none;/);
 });
 
-test("theme stays paper-light: no gradients, no shadows, single 8px radius scale", () => {
+test("theme maintains warm cream, charcoal ink, dusty rose & gold gallery palette", () => {
   const css = fs.readFileSync(path.join(PAGE, "style.css"), "utf8");
   for (const [name, value] of Object.entries({
-    "--bg": "#faf7f1", "--surface": "#ffffff", "--elevated": "#f2ede4", "--border": "#e8e2d6",
-    "--text": "#2b2b2e", "--text-muted": "#6b6b72", "--accent": "#a7988a", "--ink": "#232326",
+    "--bg": "#faf5ee", "--surface": "#fffdf9", "--elevated": "#f3e9de", "--border": "#e7dad0",
+    "--ink": "#242129", "--rose": "#b86a62", "--gold": "#c69c62", "--accent": "#b86a62",
   })) {
-    assert.match(css, new RegExp(`${name}:\\s*${value};`, "i"), `${name} must keep its paper value`);
+    assert.match(css, new RegExp(`${name}:\\s*${value};`, "i"), `${name} must keep its palette value`);
   }
-  assert.doesNotMatch(css, /gradient\(/, "no gradients allowed");
-  assert.doesNotMatch(css, /box-shadow\s*:/, "depth comes from 1px borders, not shadows");
-  assert.match(css, /--radius:\s*8px;/);
-  const radii = [...css.matchAll(/border-radius:\s*([^;]+);/g)].map(m => m[1].trim());
-  assert.ok(radii.length > 10);
-  assert.deepEqual([...new Set(radii)], ["var(--radius)"], "only the 8px radius token is allowed");
+  assert.match(css, /\.global-switcher\s*{/, "global target switcher is styled");
+  assert.match(css, /\.lightbox-overlay\s*{/, "lightbox overlay is styled");
+  assert.match(css, /\.lightbox-reader-prose\s*{/, "immersive reader is styled");
   // 脚本里不许自带圆角或用已删除的旧色板变量
   const scripts = ["app.js", "plans.js", "library.js", "dialogs.js", "gallery.js"]
     .map(file => fs.readFileSync(path.join(PAGE, file), "utf8")).join("\n");
