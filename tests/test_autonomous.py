@@ -2460,6 +2460,81 @@ def test_unrelated_mentions_never_become_automatic_notes(text, evidence, kind):
     assert state["future_task"] == "保留独立计划"
 
 
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        ("以后叫我白。", "preference"),
+        ("我喜欢听爵士乐。", "preference"),
+        ("我不喜欢蓝调！", "preference"),
+        ("我在青州工作。", "fact"),
+        ("I like jazz.", "preference"),
+        ("发歌一次就够。", "preference"),
+        ("同一件事不要重复提醒。", "preference"),
+        ("别乱动工作流。", "preference"),
+        ("以后交付成品前要自己验收。", "preference"),
+        ("说话别太狠。", "preference"),
+        ("我上班不能戴耳机。", "fact"),
+        ("我打3D游戏容易眩晕。", "fact"),
+        ("我的学历是中专。", "fact"),
+        ("我平时用 c2a。", "fact"),
+        ("我住在青州。", "fact"),
+        ("我朋友养了只叫团子的猫。", "fact"),
+    ],
+)
+def test_clear_long_term_notes_accept_original_sentence_punctuation(text, kind):
+    state = {}
+    module.apply_plan(
+        state,
+        {
+            "note_updates": [
+                {"key": "模型标题", "value": "模型改写", "kind": kind, "evidence": text}
+            ]
+        },
+        user_text=text,
+    )
+    (note,) = state["notes"].values()
+    assert note["value"] == note["evidence"] == text
+    assert note["kind"] == kind
+
+
+@pytest.mark.parametrize(
+    ("text", "evidence", "kind"),
+    [
+        ("我喜欢爵士乐吗？", "我喜欢爵士乐吗？", "preference"),
+        ("我喜欢爵士乐？", "我喜欢爵士乐", "preference"),
+        ("我今天喜欢听爵士乐。", "我今天喜欢听爵士乐。", "preference"),
+        ("如果我喜欢爵士乐。", "我喜欢爵士乐。", "preference"),
+        ("我朋友说，我住在青州。", "我住在青州。", "fact"),
+        ("假设，我住在青州。", "我住在青州。", "fact"),
+        ("我住在幸福路23号。", "我住在幸福路23号。", "fact"),
+        ("我不喜欢爵士乐。", "喜欢爵士乐。", "preference"),
+        ("我下班了。", "我下班了。", "fact"),
+        ("今天发图一次就够。", "今天发图一次就够。", "preference"),
+        ("记得发文件。", "记得发文件。", "preference"),
+        ("以后把这个任务做完。", "以后把这个任务做完。", "preference"),
+    ],
+)
+def test_broader_notes_still_require_literal_non_sensitive_statements(
+    text, evidence, kind
+):
+    state = {}
+    module.apply_plan(
+        state,
+        {
+            "note_updates": [
+                {
+                    "key": "模型标题",
+                    "value": evidence,
+                    "kind": kind,
+                    "evidence": evidence,
+                }
+            ]
+        },
+        user_text=text,
+    )
+    assert not state.get("notes")
+
+
 def test_automatic_notes_keep_literal_meaning_and_do_not_override_manual_rows():
     state = {
         "notes": {
@@ -6285,6 +6360,46 @@ def test_cancel_one_commitment_by_description():
     plugin.update_speak_commitment(state, {"cancel_speak_reason": "提醒喝药"})
     left = [item["reason"] for item in plugin.speak_schedule(state)]
     assert left == ["明早七点叫他起床"]
+    assert state["journal"][-1]["action"] == "speak_cancelled"
+
+
+def test_speak_cancellation_uses_stable_id_and_preserves_other_slots():
+    plugin, state, _ = make_plugin()
+    state["next_speak_at"] = time.time() + 1500
+    state["next_speak_reason"] = "他大概在弄吃的，过一会儿再问一句面吃上没有"
+    identifier = plugin.speak_schedule(state)[0]["id"]
+    assert f"[{identifier}]" in plugin.speak_plan_text(state)
+    plugin.update_speak_commitment(
+        state, {"next_speak_minutes": 60, "next_speak_reason": "提醒喝药"}
+    )
+    assert plugin.speak_schedule(state)[0]["id"] == identifier
+    payload = {
+        "cancel_speak_id": identifier,
+        "cancel_speak_reason": "泡面已说过，不再重复",
+    }
+    plugin.update_speak_commitment(state, payload)
+    journal_length = len(state["journal"])
+    plugin.update_speak_commitment(
+        state, {**payload, "cancel_speak_reason": "提醒喝药"}
+    )
+    assert len(state["journal"]) == journal_length
+    assert [item["reason"] for item in plugin.speak_schedule(state)] == ["提醒喝药"]
+
+
+@pytest.mark.parametrize(
+    "description", ["问面吃上没有（泡面已说过，不再重复）", "问面吃上没有(泡面已说过)"]
+)
+def test_legacy_speak_cancellation_ignores_parenthetical_explanation(description):
+    plugin, state, _ = make_plugin()
+    plugin.update_speak_commitment(
+        state,
+        {
+            "next_speak_minutes": 25,
+            "next_speak_reason": "他大概在弄吃的，过一会儿再问一句面吃上没有",
+        },
+    )
+    plugin.update_speak_commitment(state, {"cancel_speak_reason": description})
+    assert not plugin.speak_schedule(state)
     assert state["journal"][-1]["action"] == "speak_cancelled"
 
 
