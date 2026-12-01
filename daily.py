@@ -29,6 +29,60 @@ def usage_for(state):
     return state["usage"]
 
 
+def add_token_usage(state, response):
+    """Add one final LLM response's provider-reported token usage for today.
+
+    Args:
+        state: Persistent per-target state.
+        response: LLM response carrying optional TokenUsage or agent stats.
+
+    Returns:
+        The updated daily token counters.
+    """
+    now = datetime.now().astimezone()
+    day = now.date().isoformat()
+    usage = state.get("token_usage")
+    if not isinstance(usage, dict) or usage.get("day") != day:
+        usage = {
+            "day": day,
+            "input_other": 0,
+            "input_cached": 0,
+            "output": 0,
+            "unknown_calls": 0,
+            "calls": 0,
+        }
+        state["token_usage"] = usage
+    reported = getattr(response, "usage", None)
+    if reported is None:
+        stats = getattr(response, "data", None)
+        if isinstance(stats, dict):
+            stats = stats.get("token_usage") or stats
+        reported = stats if isinstance(stats, dict) else None
+    if reported is None:
+        usage["unknown_calls"] += 1
+        return usage
+    if isinstance(reported, dict):
+        values = (
+            reported.get("input_other", 0),
+            reported.get("input_cached", 0),
+            reported.get("output", 0),
+        )
+    else:
+        values = (
+            getattr(reported, "input_other", 0),
+            getattr(reported, "input_cached", 0),
+            getattr(reported, "output", 0),
+        )
+    if any(type(value) is not int or value < 0 for value in values):
+        usage["unknown_calls"] += 1
+        return usage
+    usage["input_other"] += values[0]
+    usage["input_cached"] += values[1]
+    usage["output"] += values[2]
+    usage["calls"] += 1
+    return usage
+
+
 def next_day():
     return (
         (datetime.now().astimezone() + timedelta(days=1))

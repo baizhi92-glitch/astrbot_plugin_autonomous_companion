@@ -265,6 +265,8 @@ async def test_dsh_secret_is_write_only_and_blank_patches_keep_it(dashboard):
     assert "default" not in snapshot["schema"]["dsh_api_key"]
     assert initial not in json.dumps(snapshot)
     assert "opaque-schema-test-value" not in json.dumps(snapshot)
+    session = snapshot["sessions"][0]
+    assert session["token_usage_today"]["total"] == 0
 
     await page.update_config({"enabled": False})
     await page.update_config({"enabled": True, "dsh_api_key": ""})

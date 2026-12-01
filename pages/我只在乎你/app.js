@@ -116,6 +116,7 @@ async function selectGlobalTarget(nextUmo) {
   syncTargetValue(nextUmo);
   rendered.usage = "";
   rendered.activity = "";
+  renderUsage();
   renderView(activeTab);
 }
 
@@ -305,6 +306,15 @@ function renderHeroStage(list) {
   const cards = buildPaperDeck(s);
   if (!cards.some(c => c.id === activePaperCard)) activePaperCard = cards[0].id;
   const currentCard = cards.find(c => c.id === activePaperCard) || cards[0];
+  const tokenUsage = s.token_usage_today && typeof s.token_usage_today === "object" ? s.token_usage_today : null;
+  const tokenCalls = Number(tokenUsage?.calls || 0);
+  const tokenUnknown = Number(tokenUsage?.unknown_calls || 0);
+  const tokenEmpty = tokenCalls === 0 && tokenUnknown === 0;
+  const formatTokens = value => Number(value || 0).toLocaleString("en-US");
+  const tokenBrief = tokenEmpty ? "今日暂无记录" : formatTokens(tokenUsage?.total || 0);
+  const tokenTitle = tokenEmpty
+    ? "今日 Token 用量：今日暂无记录（点击查看详情）"
+    : `输入 ${formatTokens(tokenUsage?.total_input || 0)}（含缓存 ${formatTokens(tokenUsage?.input_cached || 0)}） · 输出 ${formatTokens(tokenUsage?.output || 0)}${tokenUnknown > 0 ? ` · 有 ${tokenUnknown} 次未返回用量` : ""}`;
 
   slot.innerHTML = `
     <section class="presence-stage">
@@ -320,6 +330,7 @@ function renderHeroStage(list) {
         <div class="presence-meta-line">
           <span>下次看你 <b>${escapeHTML(s.state.next_due ? soonText(s.state.next_due) : "待定")}</b>${s.state.next_due ? " (" + timeShort(s.state.next_due) + ")" : ""}</span>
           <span>· 心率 <b>${escapeHTML(s.state.rhythm_minutes ?? data.config.interval_minutes)}m</b></span>
+          <button id="stage-token-brief" class="presence-meta-link" type="button" title="${escapeHTML(tokenTitle)}">· 今日 Token <b>${escapeHTML(tokenBrief)}</b>${tokenUnknown > 0 ? `<em class="presence-meta-note">（+${tokenUnknown} 次未知）</em>` : ""}</button>
         </div>
 
         <form id="quick-whisper-form" class="quick-note-bar">
@@ -357,6 +368,11 @@ function renderHeroStage(list) {
   $("stage-open-plans").onclick = () => tab("plans");
   $("stage-open-works").onclick = () => tab("works");
   $("stage-open-activity").onclick = () => tab("activity");
+  const tokenBriefBtn = slot.querySelector("#stage-token-brief");
+  if (tokenBriefBtn) tokenBriefBtn.onclick = () => {
+    const btn = $("meter-drawer-btn");
+    if (btn) btn.click();
+  };
 
   const qForm = slot.querySelector("#quick-whisper-form");
   if (qForm) {
@@ -622,7 +638,16 @@ function renderUsage() {
     ? `分段发送 · 每段约 ${config.proactive_segment_chars ?? 0} 字 · 间隔 ${config.proactive_segment_interval_ms ?? 0} 毫秒`
     : "一次发一整条";
   const alerts = (session.state.security_alerts || []).filter(text => String(text || "").trim());
-  const signature = [session.umo, usage, pool, morning, alerts, session.state.pause_until, session.state.pause_mode, session.state.available_tool_names, session.state.available_skill_names, config.daily_check_limit, config.daily_round_limit, config.daily_tool_limit, config.daily_message_limit, config.split_night_budget, config.night_window_start_hour, config.night_window_end_hour, config.night_budget_percent, config.morning_report_enabled, config.morning_report_hour, config.proactive_segmented_reply, config.proactive_segment_chars, config.proactive_segment_interval_ms];
+  const tokenUsage = session.token_usage_today && typeof session.token_usage_today === "object" ? session.token_usage_today : null;
+  const tokenCalls = Number(tokenUsage?.calls || 0);
+  const tokenUnknown = Number(tokenUsage?.unknown_calls || 0);
+  const tokenTotal = Number(tokenUsage?.total || 0);
+  const tokenInput = Number(tokenUsage?.total_input || 0);
+  const tokenCached = Number(tokenUsage?.input_cached || 0);
+  const tokenOutput = Number(tokenUsage?.output || 0);
+  const formatTokens = value => Number(value || 0).toLocaleString("en-US");
+  const tokenEmpty = tokenCalls === 0 && tokenUnknown === 0;
+  const signature = [session.umo, usage, tokenUsage, pool, morning, alerts, session.state.pause_until, session.state.pause_mode, session.state.available_tool_names, session.state.available_skill_names, config.daily_check_limit, config.daily_round_limit, config.daily_tool_limit, config.daily_message_limit, config.split_night_budget, config.night_window_start_hour, config.night_window_end_hour, config.night_budget_percent, config.morning_report_enabled, config.morning_report_hour, config.proactive_segmented_reply, config.proactive_segment_chars, config.proactive_segment_interval_ms];
   if (!changed("usage", signature)) return;
 
   const pct = (u, l) => l > 0 ? Math.min(100, Math.round((Number(u || 0) / Number(l)) * 100)) : 0;
@@ -633,6 +658,21 @@ function renderUsage() {
     ["发送尝试", usage.messages || 0, config.daily_message_limit],
   ];
 
+  const tokenCard = `
+    <div class="token-usage-card">
+      <div class="token-usage-head">
+        <span class="hint">今日 Token 用量</span>
+        <b class="token-usage-total">${tokenEmpty ? "今日暂无记录" : formatTokens(tokenTotal)}</b>
+      </div>
+      ${tokenEmpty ? "" : `
+        <div class="token-usage-breakdown">
+          <span>输入 <b>${formatTokens(tokenInput)}</b>（其中缓存输入 <b>${formatTokens(tokenCached)}</b>）</span>
+          <span>输出 <b>${formatTokens(tokenOutput)}</b></span>
+        </div>`}
+      ${tokenUnknown > 0 ? `<p class="hint token-usage-warn">有 ${tokenUnknown} 次调用未返回用量，合计仅含已知用量</p>` : ""}
+    </div>
+  `;
+
   host.innerHTML = `
     <p class="hint">${escapeHTML(usage.day || "今日")} · 判断 ${usage.checks || 0}/${config.daily_check_limit || "∞"} · 执行 ${usage.rounds || 0}/${config.daily_round_limit || "∞"} · 工具 ${usage.tools || 0}/${config.daily_tool_limit || "∞"} · 发送尝试 ${usage.messages || 0}/${config.daily_message_limit || "∞"} · 失败 ${usage.failures || 0}</p>
     <div class="quota-grid">
@@ -642,6 +682,7 @@ function renderUsage() {
           <div class="quota-track"><div class="quota-fill" style="width:${pct(used, limit)}%"></div></div>
         </div>`).join("")}
     </div>
+    ${tokenCard}
     <div class="pause-strip">
       <div class="row wrap">
         <span class="pill ${pause ? "warn" : "ok"}">${pause ? (session.state.pause_mode === "messages" ? "仅免打扰" : "全部暂停") : "正常运行"}</span>
@@ -1187,16 +1228,17 @@ function applyStudioMood(mood) {
       : '<svg class="icon" viewBox="0 0 18 18"><circle cx="9" cy="9" r="3.2"/><path d="M9 2v1.6M9 14.4V16M2 9h1.6M14.4 9H16M4.1 4.1l1.1 1.1M12.8 12.8l1.1 1.1M13.9 4.1l-1.1 1.1M5.2 12.8l-1.1 1.1"/></svg>';
   }
 }
+const MOOD_STORAGE_KEY = "quiet-studio-mood-v8";
 try {
-  applyStudioMood(window.localStorage ? window.localStorage.getItem("quiet-studio-mood-v7") || "twilight" : "twilight");
+  applyStudioMood(window.localStorage ? window.localStorage.getItem(MOOD_STORAGE_KEY) || "day" : "day");
 } catch {
-  applyStudioMood("twilight");
+  applyStudioMood("day");
 }
 if (moodToggle) {
   moodToggle.onclick = () => {
     const next = document.documentElement?.dataset?.mood === "day" ? "twilight" : "day";
     applyStudioMood(next);
-    try { if (window.localStorage) window.localStorage.setItem("quiet-studio-mood-v7", next); } catch {}
+    try { if (window.localStorage) window.localStorage.setItem(MOOD_STORAGE_KEY, next); } catch {}
   };
 }
 

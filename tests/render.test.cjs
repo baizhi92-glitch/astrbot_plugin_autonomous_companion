@@ -194,6 +194,48 @@ test("daytime shows the night quota as an upcoming switch, not a fake pool", () 
   assert.match(html, /每天 08:00 之后讲一次，今天还没讲/);
 });
 
+test("overview usage panel shows today's token usage, cached input breakdown, unknown-call notice, and empty state", () => {
+  const h = harness();
+  load(h, baseState({}));
+  h.run(`
+    data.sessions[0].token_usage_today = {
+      day: "2026-12-01", input_other: 0, input_cached: 0, output: 0,
+      total_input: 0, total: 0, calls: 0, unknown_calls: 0,
+    };
+    document.getElementById("overview-target").value = "${UMO}";
+    renderUsage();
+  `);
+  let html = h.byId("usage").innerHTML;
+  assert.match(html, /今日 Token 用量/);
+  assert.match(html, /今日暂无记录/);
+  assert.doesNotMatch(html, /未返回用量/);
+
+  h.run(`
+    data.sessions[0].token_usage_today = {
+      day: "2026-12-01", input_other: 3000, input_cached: 2000, output: 1500,
+      total_input: 5000, total: 6500, calls: 4, unknown_calls: 2,
+    };
+    renderUsage();
+  `);
+  html = h.byId("usage").innerHTML;
+  assert.match(html, /今日 Token 用量[\s\S]*6,500/);
+  assert.match(html, /输入[\s\S]*5,000[\s\S]*其中缓存输入[\s\S]*2,000/);
+  assert.match(html, /输出[\s\S]*1,500/);
+  assert.match(html, /有 2 次调用未返回用量，合计仅含已知用量/);
+  assert.doesNotMatch(html, /今日暂无记录/);
+
+  h.run(`
+    data.sessions[0].token_usage_today = {
+      day: "2026-12-01", input_other: 0, input_cached: 0, output: 0,
+      total_input: 0, total: 0, calls: 0, unknown_calls: 1,
+    };
+    renderUsage();
+  `);
+  html = h.byId("usage").innerHTML;
+  assert.match(html, /有 1 次调用未返回用量，合计仅含已知用量/);
+  assert.doesNotMatch(html, /今日暂无记录/);
+});
+
 test("overview card shows the self-committed opening with relative time", () => {
   const h = harness();
   load(h, baseState({

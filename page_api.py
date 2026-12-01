@@ -7,6 +7,7 @@ import re
 import stat
 import time
 import wave
+from datetime import datetime
 from pathlib import Path
 
 from astrbot.api.star import StarTools
@@ -96,6 +97,7 @@ class CompanionPageAPI:
                     owner.library_jobs[umo] = asyncio.create_task(
                         self.refresh_library(umo)
                     )
+        today = datetime.now().astimezone().date().isoformat()
         for state in owner.states.values():
             usage_for(state)
             backfill_library(state)
@@ -130,6 +132,32 @@ class CompanionPageAPI:
                 "sessions": [
                     {
                         "umo": umo,
+                        "token_usage_today": {
+                            **(
+                                state.get("token_usage", {})
+                                if state.get("token_usage", {}).get("day") == today
+                                else {
+                                    "day": today,
+                                    "input_other": 0,
+                                    "input_cached": 0,
+                                    "output": 0,
+                                    "unknown_calls": 0,
+                                    "calls": 0,
+                                }
+                            ),
+                            "total_input": sum(
+                                state.get("token_usage", {}).get(key, 0)
+                                for key in ("input_other", "input_cached")
+                            )
+                            if state.get("token_usage", {}).get("day") == today
+                            else 0,
+                            "total": sum(
+                                state.get("token_usage", {}).get(key, 0)
+                                for key in ("input_other", "input_cached", "output")
+                            )
+                            if state.get("token_usage", {}).get("day") == today
+                            else 0,
+                        },
                         "active": umo in targets,
                         "running": umo in owner.running,
                         # 当前用的是白天池还是夜间池、各用掉多少，供页面显示。
@@ -502,6 +530,19 @@ class CompanionPageAPI:
             return {"status": "ok", "data": {"token": token}}
         state = owner.states.setdefault(umo, owner.new_state())
         migrate_user_notes(state)
+        if action == "token_usage":
+            usage = state.get("token_usage", {})
+            today = datetime.now().astimezone().date().isoformat()
+            if usage.get("day") != today:
+                usage = {
+                    "day": today,
+                    "input_other": 0,
+                    "input_cached": 0,
+                    "output": 0,
+                    "unknown_calls": 0,
+                    "calls": 0,
+                }
+            return {"status": "ok", "data": dict(usage)}
         if action == "long_task":
             operation = body.get("operation")
             if operation == "create":

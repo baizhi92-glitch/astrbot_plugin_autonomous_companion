@@ -443,6 +443,56 @@ async def test_save_work_cannot_overwrite_manuscript_with_new_chapter(
 
 
 @pytest.mark.asyncio
+async def test_read_work_is_scoped_to_indexed_text_and_reads_manuscript_by_id(
+    tmp_path, monkeypatch
+):
+    import hashlib
+
+    from data.plugins.astrbot_plugin_autonomous_companion import compiled_work, works
+
+    plugin, state, event = make_plugin()
+    event.owner = plugin
+    monkeypatch.setattr(works.StarTools, "get_data_dir", lambda _: tmp_path)
+    monkeypatch.setattr(compiled_work.StarTools, "get_data_dir", lambda _: tmp_path)
+    root = (
+        tmp_path
+        / "works"
+        / hashlib.sha256(event.unified_msg_origin.encode()).hexdigest()[:16]
+    )
+    root.mkdir(parents=True)
+    chapters = []
+    for n, title in enumerate(("三厘米·第一章 序", "三厘米·第二章 岸"), 1):
+        path = root / f"chapter-{n}.txt"
+        path.write_text(f"{title}\n\n原文第{n}章。", encoding="utf-8")
+        module.register_local_work(
+            state, str(path), "autonomous_save_work", title, status="finished"
+        )
+        chapters.append(state["work_library"][-1]["id"])
+    duplicate_path = root / "chapter-2-older.txt"
+    duplicate_path.write_text("三厘米·第二章 旧版\n\n不同的旧稿。", encoding="utf-8")
+    module.register_local_work(
+        state,
+        str(duplicate_path),
+        "autonomous_save_work",
+        "三厘米·第二章 旧版",
+        status="drafting",
+    )
+    outside = tmp_path / "private.txt"
+    outside.write_text("not indexed", encoding="utf-8")
+
+    reader = works.ReadWorkTool(event)
+    listed = json.loads(await reader.call(None, query="三厘米"))
+    assert set(chapters).issubset({row["work_id"] for row in listed["works"]})
+    body = json.loads(await reader.call(None, work_id=chapters[0]))
+    assert body["content"].endswith("原文第1章。")
+    assert "not indexed" not in json.dumps(listed)
+    assert not json.loads(await reader.call(None, query="private"))["works"]
+    assert not json.loads(await reader.call(None, work_id="../private.txt"))["ok"]
+    with pytest.raises(ValueError, match="存在不同版本"):
+        module.compile_chapters(state, event.unified_msg_origin, "三厘米")
+
+
+@pytest.mark.asyncio
 async def test_finalizing_chapters_automatically_updates_one_visible_collection(
     tmp_path, monkeypatch
 ):

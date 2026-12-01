@@ -7,7 +7,7 @@ CONTRACT_PROMPT = """为任务建立执行契约，不执行任务，只输出 J
 {"mode":"reply|action","steps":[{"goal":"一个可核对目标","tools":["实际工具名"],"accept":"observed|success|completed","criterion":"完成条件"}]}。
 reply 表示仅文字回复、聊天、解释，或直接写出正文就能满足当前目标，steps=[]。如果目标是留下可继续编辑的作品文件，保存应作为 action 的完成条件；分享仅在本轮目标明确要求时列入，不能把保存推成发送。
 action 表示需要查询实时信息、操作外部系统、控制设备、安排日程、执行代码、修改数据或其他真实动作，不能仅靠说话满足。
-最多4步骤；每步 tools 必须来自提供的工具清单。查询可用 observed；实际改变需 success；异步任务最终产出需 completed。
+最多4步骤；每步 tools 必须来自提供的工具清单。查询可用 observed；作品库原稿读取 autonomous_read_work 属只读查询，可用 observed，不能据此声称已校对、定稿或修改；实际改变需 success；异步任务最终产出需 completed。
 action 中只有纯文字回复步骤可加 kind="reply" 并令 tools=[]；外部查询/动作均为 kind="external"，缺少工具仍不能视为完成。
 缺少所需工具时 tools=[]，仍保持 action。不能为了绕过缺工具而改成 reply。
 当前私聊对象已由程序绑定，昵称不是待检索的图片/颜色/角色关键词。“连续找对方聊天/骚扰对方”在此指自然的多轮私聊，属于 reply，不以用户先回复或澄清为完成前置条件。若真的需要澄清，也属于文字交流，不虚构一个无工具的外部澄清动作。
