@@ -69,6 +69,7 @@ from .conditions import refresh_conditions
 from .creative_artifacts import CREATIVE_ARTIFACT_TOOL, SaveCreativeArtifactTool
 from .daily import (
     active_budget_override,
+    add_token_usage,
     count,
     exhausted,
     next_day,
@@ -143,7 +144,7 @@ from .planning import (
 from .service_check import refresh_services
 from .skill_context import load_skill_context
 from .task_control import cancel_tasks, pending_tasks
-from .works import SaveWorkTool
+from .works import READ_WORK_TOOL, ReadWorkTool, SaveWorkTool
 
 # ============================== 依赖的私有约定 ==============================
 # 这一段不是功能代码，是给以后改它的人（包括我）留下的说明：下面这些东西
@@ -862,7 +863,7 @@ class BudgetTool(FunctionTool):
                     )
 
 
-@register("AutonomousCompanion", "local", "我只在乎你：自主心跳与无回复续行", "1.13.14")
+@register("AutonomousCompanion", "local", "我只在乎你：自主心跳与无回复续行", "1.13.15")
 class AutonomousCompanion(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -941,7 +942,7 @@ class AutonomousCompanion(Star):
         "不要写套话，也不要重复上一轮的标题。"
     )
 
-    async def control_output(self, response, provider, kind):
+    async def control_output(self, response, provider, kind, event=None):
         """Repair malformed control output once without replaying tools.
 
         Args:
@@ -977,6 +978,8 @@ class AutonomousCompanion(Star):
             + "\n原文：\n"
             + text[:12000],
         )
+        if event is not None and event.unified_msg_origin in self.states:
+            add_token_usage(self.states[event.unified_msg_origin], repaired)
         try:
             parsed = parse_object(repaired.completion_text or "")
             if kind == "action" and "message" not in parsed:
@@ -1959,6 +1962,8 @@ class AutonomousCompanion(Star):
                 ),
                 15,
             )
+            if event.unified_msg_origin in self.states:
+                add_token_usage(self.states[event.unified_msg_origin], response)
             payload = parse_object(response.completion_text or "")
             claims = payload.get("claims")
             guarded = str(payload.get("text") or "").strip()
@@ -2867,6 +2872,7 @@ class AutonomousCompanion(Star):
     def tools(self, event, persona) -> ToolSet:
         tools = ToolSet()
         tools.add_tool(BudgetTool(SaveWorkTool(event), event))
+        tools.add_tool(BudgetTool(ReadWorkTool(event), event))
         tools.add_tool(BudgetTool(SendArtifactTool(event), event))
         # 关掉的能力就不给模型看见：能跑命令、能碰本机的工具默认不在清单里，
         # 免得模型一遍遍去试一个注定被拒的工具，也免得“看着有这个本事”。
@@ -3202,7 +3208,8 @@ class AutonomousCompanion(Star):
                 system_prompt=f"{persona.get('prompt', '')}\n{REAL_TIME_RULES}\n{DECISION_PROMPT}\n{AUTONOMOUS_DIALOGUE_PROMPT}\n{PLANNING_PROMPT}",
                 prompt=real_time_context(state, continuation) + context_text,
             )
-            decision = await self.control_output(response, provider, "decision")
+            add_token_usage(state, response)
+            decision = await self.control_output(response, provider, "decision", event)
         if decision.get("action") not in {"chat", "create", "tools", "silent"}:
             raise ValueError("Invalid autonomous action")
         share_goal = (
@@ -3417,6 +3424,16 @@ class AutonomousCompanion(Star):
         state["available_tool_names"] = [tool.name for tool in available_tools.tools]
         if (
             resumed
+            and any(
+                receipt.get("tool") == READ_WORK_TOOL
+                for receipt in event.action_receipts
+            )
+            and READ_WORK_TOOL not in state["available_tool_names"]
+        ):
+            available_tools.add_tool(BudgetTool(ReadWorkTool(event), event))
+            state["available_tool_names"].append(READ_WORK_TOOL)
+        if (
+            resumed
             and getattr(event, "media_deliveries", 0)
             and execution_verdict(event, "contract")[0] != "verified"
         ):
@@ -3476,10 +3493,13 @@ class AutonomousCompanion(Star):
                     ensure_ascii=False,
                 ),
             )
+            add_token_usage(state, planned)
             await self.check_current(event)
             try:
                 event.execution_contract = validate_contract(
-                    await self.control_output(planned, provider, "execution contract"),
+                    await self.control_output(
+                        planned, provider, "execution contract", event
+                    ),
                     state["available_tool_names"],
                 )
             except ValueError as exc:
@@ -3530,6 +3550,7 @@ class AutonomousCompanion(Star):
                     for tool in available_tools.tools
                     if tool.name not in no_replay
                     or tool.name in self.config.get("condition_query_tools", [])
+                    or tool.name == READ_WORK_TOOL
                 ]
             )
         if (
@@ -3557,7 +3578,14 @@ class AutonomousCompanion(Star):
             event.checkpoint_pending = False
             await self.save()
             return decision
-        context_text += "\n本轮明确目标优先于历史项目：不得用续写旧小说或推进其他项目替代当前目标。若当前目标因禁止发消息而无法完成，返回 blocked_reason，保留任务，不声称完成。"
+        context_text += (
+            "\n本轮明确目标优先于历史项目：不得用续写旧小说或推进其他项目替代当前目标。"
+            "若用户当前明确要求核对作品，先用 autonomous_read_work 按标题查条目，再按作品 ID 分段读原文；"
+            "逐章比对、标出冲突版本和缺章，不猜测、不覆盖原稿。读到正文不等于完成校对或定稿。"
+            "只有用户或任务明确要求保存结项稿、且版本冲突已解决并完成必要核对，才能用保存工具。"
+            "工具不可用或原文不可读时如实报告阻碍，不声称原文不存在。"
+            "若当前目标因禁止发消息而无法完成，返回 blocked_reason，保留任务，不声称完成。"
+        )
         digest = action_digest(
             event, state, self.number("action_digest_chars", 1500, 0, 8000)
         )
@@ -3589,8 +3617,9 @@ class AutonomousCompanion(Star):
             tool_call_timeout=self.number("tool_timeout_seconds", 120, 5, 600),
             agent_hooks=self.notification_hooks,
         )
+        add_token_usage(state, response)
         await self.check_current(event)
-        result = await self.control_output(response, provider, "action")
+        result = await self.control_output(response, provider, "action", event)
         await self.check_current(event)
         verification, verification_reason = execution_verdict(event, action_family)
         if action_family and verification == "unexecuted":
@@ -3606,8 +3635,9 @@ class AutonomousCompanion(Star):
                 tool_call_timeout=self.number("tool_timeout_seconds", 120, 5, 600),
                 agent_hooks=self.notification_hooks,
             )
+            add_token_usage(state, response)
             await self.check_current(event)
-            result = await self.control_output(response, provider, "action")
+            result = await self.control_output(response, provider, "action", event)
             await self.check_current(event)
             verification, verification_reason = execution_verdict(event, action_family)
         contract = getattr(event, "execution_contract", {})
@@ -3658,8 +3688,9 @@ class AutonomousCompanion(Star):
                     tool_call_timeout=self.number("tool_timeout_seconds", 120, 5, 600),
                     agent_hooks=self.notification_hooks,
                 )
+                add_token_usage(state, response)
                 await self.check_current(event)
-                result = await self.control_output(response, provider, "action")
+                result = await self.control_output(response, provider, "action", event)
                 await self.check_current(event)
                 verification, verification_reason = execution_verdict(
                     event, action_family
@@ -5404,6 +5435,7 @@ class AutonomousCompanion(Star):
                 ),
                 60,
             )
+            add_token_usage(state, response)
             if (
                 self.stopping
                 or not self.config.get("enabled", True)
