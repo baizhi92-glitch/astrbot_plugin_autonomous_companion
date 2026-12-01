@@ -14,13 +14,40 @@ from .lifecycle import appointment_updates
 from .notes import NOTE_KINDS
 
 PROJECT_SLOT_STATUSES = frozenset({"active", "paused"})
-_NOTE_CLAUSE = re.compile(r"[^，。！？；,!?;\n]+[！？!?]?")
+_NOTE_CLAUSE = re.compile(r"[^，。！？；,.!?;\n]+[！？!?]?")
 _NOTE_TRANSIENT = re.compile(
     r"今天|今晚|今早|明天|昨天|刚才|目前|暂时|这次|这一回|这周|最近|此刻|现在|开玩笑|演戏|角色扮演|假设|比方说|举个例子|不是说我|这句|这句话|台词|转述"
 )
 _NOTE_PREFERENCE = re.compile(
     r"^(?:我(?:希望|更喜欢|不喜欢)你|以后|今后|从今往后|往后|平时|每次|一直|"
-    r"请(?:叫我|称呼我|不要叫我|别叫我)|(?:别|不要)再叫我|from now on\b|always\b|please call me\b)",
+    r"请(?:叫我|称呼我|不要叫我|别叫我)|(?:别|不要)再叫我|"
+    r"(?:跟我说话|和我聊天|说话|聊天|回复我)(?:时|的时候)?(?:别|不要|不用|不必|请)|"
+    r"from now on\b|always\b|please call me\b)",
+    re.IGNORECASE,
+)
+# Allow durable instructions about recurring collaboration, not one-off assignments.
+_NOTE_ROUTINE = re.compile(
+    r"^(?!.*(?:这个|那个|当前|本次|本轮)(?:任务|待办|提醒|文件|成品))"
+    r"(?=.*(?:工作流|调参|模板|验收|日志|任务|提醒|定时|待办|成品|发歌|发图|发文件|分享|记录))"
+    r"(?:以后|今后|往后|平时|每次|总是|(?:不要|别|不用|不必)(?=.*(?:工作流|重复|反复))|"
+    r"(?:同一件事|(?:发歌|发图|分享作品|交付成品|查日志|建任务|改工作流|出图)时?)"
+    r"(?:别|不要|不用|不必|要|先|只|一次|必须)).+"
+)
+_NOTE_TASTE = re.compile(
+    r"^(?:我(?:更|最|一直|特别|很|比较)?(?:[不挺]?(?:喜欢|爱好)|偏爱|讨厌)"
+    r"(?![你他她它]|这次|这个|那个)\S.{0,178}|"
+    r"I (?:really |generally )?(?:like|love|prefer|dislike|enjoy|hate|don't like) "
+    r"(?!you\b|this\b|that\b)\S.{0,178})$",
+    re.IGNORECASE,
+)
+_NOTE_LIFE_FACT = re.compile(
+    r"^(?:我(?:住在|定居在?|长期住在|常住在?|在)\s*[^\s，。]{2,32}(?:工作|上班|上学|读书|居住)|"
+    r"我(?:住在|定居在?|长期住在|常住在?)\s*[^\s，。！？]{2,32}|"
+    r"我(?:的职业是|从事|做的是)\s*\S.{0,60}|"
+    r"我(?:的学历是|毕业于|是.{1,28}毕业的|老家(?:是|在)|平时用|一直用|平常用|用的是)\s*\S.{0,60}|"
+    r"我(?:上班|在[^\s，。]{1,20}上班|工作)时?(?:不能|不允许|不方便)\S.{0,45}|"
+    r"我(?:玩|打|看)[^\s，。]{1,32}(?:容易|会)(?:犯)?(?:3[Dd]眩晕|晕3[Dd]|眩晕|头晕|眼晕)|"
+    r"I (?:live|work|study) in [\w][\w .'-]{1,60})$",
     re.IGNORECASE,
 )
 _NOTE_FACT = re.compile(
@@ -233,7 +260,8 @@ PLANNING_PROMPT = """
 next_check_minutes: 5~180，选择下次周期主动判断的间隔；有具体原因才改变。
 next_speak_minutes: 5~1440，你自己约定多少分钟后开口说话；到点会专门为这个约定唤醒你。填 0 取消全部未到期的约定。
 next_speak_reason: 简短说明为什么选这个时间。同一件事再约一次会自动和旧那条合并，不会叠成几个闹钟，不必自己避让。
-cancel_speak_reason: 想撤掉某个约定时，用一句话写下那件事（例如"五点半问他下工"），系统按意思匹配并取消它；这是你自己的约定，自己决定，不用征求用户同意。
+cancel_speak_id: 想撤掉某条开口约定时，从当前待开口列表复制该条 ID；没有看到对应 ID 就省略，不要猜测或取消全部。
+cancel_speak_reason: 可选的取消理由，配合 cancel_speak_id 使用；不要拿解释文字代替 ID。这是你自己的约定，不用征求用户同意。
 只在确实想到时候说点什么时使用，不要每轮都约定，也不要用它代替 rhythm_minutes 的长期节奏。
 有工具能实际推进的事，本轮就动手做，不要只写进 future_task 当设想；真做不动才留给下次，并把卡点写清楚。
 调用工具前先想清这一步要得到什么；没有实际推进就不要为了填满一轮而调用。
@@ -296,7 +324,7 @@ CHAT_PLANNING_PROMPT = (
 还可包含 note_updates: [{"key":"这条的主题","value":"具体内容",
 "kind":"preference 或 fact 或 interest","evidence":"用户原话中的连续片段",
 "confirmed":true 或 false,"drop":可选，true 表示删掉这个主题}]，每轮最多 3 条改动。
-自动记事只用 preference（用户明确要求长期如何互动）与 fact（有助于陪伴的、用户明确陈述的事实）。用户是陪伴对象，不是助手。
+自动记事只用 preference（明确的长期互动偏好、反复适用的协作习惯或稳定喜好）与 fact（用户明确陈述、以后有用的背景或限制，如工作城市、学历、常用工具、上班不能戴耳机）。以后可能影响怎么陪他、怎么交付，才值得记。比如「发歌一次就够」「同一件事不要重复提醒」「不要改工作流」可长期记；某次下班、某顿饭、只给当前任务的指令不记。不要把一次语气、沉默或玩笑推断成性格、关系或意图。用户是陪伴对象，不是助手。不记录精确地址、证件号码或凭据。
 例如：『以后叫我白』『平时聊天别用敬语』是长期互动偏好；『我朋友养了只叫团子的猫』是关于用户身边关系的事实，必须保留“朋友”，不能改为用户本人养猫，也不能推成用户喜欢猫。
 『那个插件不再用了，也不打算继续修』是特定事项的决定，不是长期偏好或个人事实；只有明确关联现有事项时才走项目／取消逻辑。临时请求、偶遇、角色扮演、引用和问题不入库，日期约定走约定字段。
 key 用稳定短标签，同类同主题才复用；evidence 必须完整逐字复制本轮原话中的一段独立陈述，保留主语、否定和时间限定，不能只截关键词。value 使用原话，不补人物、对象、细节或推断。
@@ -516,7 +544,10 @@ def apply_plan(
             user_text,
         )
         or any(mark in user_text for mark in '“”「」『』"`')
-        else [clause.strip() for clause in _NOTE_CLAUSE.findall(user_text)]
+        else {
+            clause.strip().rstrip("。.!！").rstrip()
+            for clause in _NOTE_CLAUSE.findall(user_text)
+        }
     )
     for item in merged[:6]:
         if (
@@ -537,6 +568,7 @@ def apply_plan(
         old = retained_notes.get(key, {})
         kind = item.get("kind") if item.get("kind") in NOTE_KINDS else "fact"
         if not explicit_edit:
+            statement = evidence.rstrip("。.!！").rstrip()
             if (
                 item.get("kind") not in ("preference", "fact")
                 or item.get("drop") is True
@@ -546,29 +578,37 @@ def apply_plan(
                         key not in evidence
                         or old.get("kind") != kind
                         or old.get("pinned")
-                        or old.get("source") == "manual"
+                        or old.get("source") in {"manual", "explicit_user"}
                     )
                 )
                 or not 3 <= len(evidence) <= 240
-                or evidence not in clauses
-                or evidence.endswith(("?", "？"))
-                or _NOTE_TRANSIENT.search(evidence)
+                or statement not in clauses
+                or statement.endswith(("?", "？", "吗", "么"))
+                or _NOTE_TRANSIENT.search(statement)
                 or re.search(
-                    r"测试一下|帮我|能不能|能否|可以吗|身份证|密码|验证码|门牌号",
-                    evidence,
-                )
-            ):
-                continue
-            if kind == "preference" and (
-                not _NOTE_PREFERENCE.match(evidence)
-                or not re.search(
-                    r"叫我|称呼我|发消息|发语音|回复|跟我|和我|聊天|语气|敬语|称呼|开口|说话|感叹号|打扰|提起|话题|联系我|\b(?:call me|message me|reply|address me|contact me)\b",
-                    evidence,
+                    r"测试一下|帮我|能不能|能否|可以吗|身份证|密码|验证码|门牌号|街道|小区|楼栋|单元|室号|(?:路|街|巷|胡同)(?:口|\d|[一二三四五六七八九十]+号|$)|\d+\s*(?:号|栋|楼|室)|\b(?:password|passcode|verification code|\d+\s+\w+.*\b(?:street|road|avenue|lane|drive|st|rd|ave))\b",
+                    statement,
                     re.IGNORECASE,
                 )
             ):
                 continue
-            if kind == "fact" and not _NOTE_FACT.match(evidence):
+            if (
+                kind == "preference"
+                and not _NOTE_TASTE.fullmatch(statement)
+                and not _NOTE_ROUTINE.fullmatch(statement)
+                and (
+                    not _NOTE_PREFERENCE.match(statement)
+                    or not re.search(
+                        r"叫我|称呼我|发消息|发语音|回复|跟我|和我|聊天|语气|敬语|称呼|开口|说话|感叹号|打扰|提起|话题|联系我|\b(?:call me|message me|reply|address me|contact me)\b",
+                        statement,
+                        re.IGNORECASE,
+                    )
+                )
+            ):
+                continue
+            if kind == "fact" and not (
+                _NOTE_FACT.match(statement) or _NOTE_LIFE_FACT.fullmatch(statement)
+            ):
                 continue
             # Persist the literal statement rather than a model-expanded claim.
             value = evidence

@@ -863,7 +863,7 @@ class BudgetTool(FunctionTool):
                     )
 
 
-@register("AutonomousCompanion", "local", "我只在乎你：自主心跳与无回复续行", "1.13.15")
+@register("AutonomousCompanion", "local", "我只在乎你：自主心跳与无回复续行", "1.13.16")
 class AutonomousCompanion(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -1127,7 +1127,7 @@ class AutonomousCompanion(Star):
             state: Target state.
 
         Returns:
-            Sorted list of {"at", "reason", "set_at"} dicts.
+            Sorted list of {"id", "at", "reason", "set_at"} dicts.
         """
         slots = state.get("speak_schedule")
         clean = self._clean_slots(slots)
@@ -1159,12 +1159,16 @@ class AutonomousCompanion(Star):
                 continue
             if at <= 0:
                 continue
+            reason = str(item.get("reason") or "")[:500]
+            # Derive a repeatable ID for legacy rows without mutating on read.
+            identifier = (
+                item.get("id")
+                or uuid.uuid5(
+                    uuid.NAMESPACE_OID, json.dumps(["speak", at, set_at, reason])
+                ).hex[:12]
+            )
             clean.append(
-                {
-                    "at": at,
-                    "reason": str(item.get("reason") or "")[:500],
-                    "set_at": set_at,
-                }
+                {"id": identifier, "at": at, "reason": reason, "set_at": set_at}
             )
         clean.sort(key=lambda item: item["at"])
         return clean
@@ -1210,12 +1214,14 @@ class AutonomousCompanion(Star):
             datetime.fromtimestamp(item["at"]).astimezone().strftime("%m-%d %H:%M")
             for item in slots[:3]
         )
-        reasons = "；".join(item["reason"] or "未说明原因" for item in slots[:3])
+        reasons = "；".join(
+            f"[{item['id']}] {item['reason'] or '未说明原因'}" for item in slots[:3]
+        )
         extra = f"（还有 {len(slots) - 3} 个更晚的约定）" if len(slots) > 3 else ""
         return (
             f"你已和自己约定于 {times} 开口（原因：{reasons}）{extra}。"
             "未到点前不必提前开口；要改就再约一次，同一件事会自动合并成一条，不会叠成几个闹钟。"
-            "不想要了用 cancel_speak_reason 写下那件事就能撤掉；填 0 才取消全部。"
+            "要取消其中一条，在 cancel_speak_id 填对应方括号内的 ID；如需解释，把理由单独放在 cancel_speak_reason。只有 next_speak_minutes 填 0 才取消全部。"
             "这是你自己的约定，自己改就行，不用问用户。\n"
         )
 
@@ -1281,7 +1287,12 @@ class AutonomousCompanion(Star):
                 item["at"] = max(item["at"], state.get("pause_until", 0))
             at = max(at, state.get("pause_until", 0))
         # 同一件事她每轮都会换个说法再约一次：按意思合并成一条，别叠成几个闹钟。
-        candidate = {"at": at, "reason": reason, "set_at": time.time()}
+        candidate = {
+            "id": uuid.uuid4().hex[:12],
+            "at": at,
+            "reason": reason,
+            "set_at": time.time(),
+        }
         same = find_same(slots, candidate)
         if same is not None:
             same["at"] = at
@@ -1309,21 +1320,38 @@ class AutonomousCompanion(Star):
 
         Args:
             state: Target state.
-            payload: Control output, possibly carrying ``cancel_speak_reason``.
+            payload: Control output carrying an optional ID and explanation.
 
         Returns:
             None. Matching entries are removed and the outcome is journaled.
         """
         wanted = str(payload.get("cancel_speak_reason") or "").strip()
-        if not wanted:
+        if not wanted and "cancel_speak_id" not in payload:
             return
         slots = self.speak_schedule(state)
-        target = best_match(slots, wanted)
-        if target is None:
-            self.journal(
-                state, "speak_cancel_missed", "想取消的约定没找到：" + wanted[:80]
-            )
+        if not slots:
             return
+        if "cancel_speak_id" in payload:
+            identifier = payload["cancel_speak_id"]
+            if not isinstance(identifier, str) or not identifier.strip():
+                return
+            target = next(
+                (item for item in slots if item["id"] == identifier.strip()), None
+            )
+            if target is None:
+                # A repeated cancellation or an obsolete ID must not touch another slot.
+                return
+        else:
+            # Older responses may append an explanation to the target description.
+            subject = re.sub(r"\s*(?:（[^（）]*）|\([^()]*\))\s*$", "", wanted).strip()
+            target = best_match(slots, subject)
+            if target is None:
+                self.journal(
+                    state,
+                    "speak_cancel_missed",
+                    "未取消：没有匹配的待开口约定（" + wanted[:80] + "）",
+                )
+                return
         self.store_speak_schedule(state, [item for item in slots if item is not target])
         self.journal(
             state,
