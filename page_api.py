@@ -46,7 +46,13 @@ from .library_management import add_text_work, organize_work, remove_work
 from .long_tasks import control_task as control_long_task
 from .long_tasks import create_task as create_long_task
 from .notes import NOTE_KINDS, migrate_user_notes
-from .outbox import DispatchOutcome, enqueue_work, output_chain
+from .outbox import (
+    DispatchOutcome,
+    enqueue_work,
+    output_chain,
+    share_status,
+    shared_finished_works,
+)
 from .planning import apply_plan, control_project, resolve_project
 from .work_versions import VERSION_ID, list_work_versions, replace_work_text
 
@@ -109,6 +115,24 @@ class CompanionPageAPI:
                 for umo, state in owner.states.items()
             },
         )
+        indexed = {
+            umo: {row["id"]: row for row in rows} for umo, rows in library_views.items()
+        }
+        for umo, state in owner.states.items():
+            rows = library_views.get(umo, [])
+            for row in rows:
+                row["share_status"] = share_status(state, row)
+            for source, row in shared_finished_works(owner.states, umo):
+                view = indexed.get(source, {}).get(row["id"])
+                if view is not None:
+                    rows.append(
+                        {
+                            **view,
+                            "shared": "unknown",
+                            "shared_catalogue": True,
+                            "share_status": share_status(state, row, foreign=True),
+                        }
+                    )
         public_schema = {
             **self.schema,
             "dsh_api_key": {
@@ -772,9 +796,19 @@ class CompanionPageAPI:
                     "图片未保存：" + item.get("archive_error", "无法读取原图")
                 )
             return {"status": "ok", "data": {"saved": True}}
+        source_origin, source_state = umo, state
+        if action in {"work_download", "work_read", "work_image", "work_to_outbox"}:
+            identifier = body.get("id")
+            for source, row in shared_finished_works(owner.states, umo):
+                if row["id"] == identifier:
+                    source_origin, source_state = source, owner.states[source]
+                    break
         if action == "work_download":
             file = await asyncio.to_thread(
-                download_library_file, state, body.get("id"), origin=umo
+                download_library_file,
+                source_state,
+                body.get("id"),
+                origin=source_origin,
             )
             return {"status": "ok", "data": file}
         elif action == "work_delete":
@@ -785,20 +819,22 @@ class CompanionPageAPI:
             return {"status": "ok", "data": {"deleted": True}}
         elif action == "work_image":
             image = await read_library_image(
-                state,
+                source_state,
                 body.get("id"),
                 str(owner.config.get("comfyui_url", "http://127.0.0.1:8188")),
             )
             return {"status": "ok", "data": {"image": image}}
         elif action == "work_read":
             text = await asyncio.to_thread(
-                read_library_text, state, body.get("id"), origin=umo
+                read_library_text, source_state, body.get("id"), origin=source_origin
             )
             return {"status": "ok", "data": {"content": text}}
         elif action == "work_to_outbox":
             if umo in owner.running or umo in owner.chat_tasks:
                 raise ValueError("正在执行或整理，请稍后加入成果箱")
-            enqueue_work(state, body.get("id"), origin=umo)
+            enqueue_work(
+                state, body.get("id"), origin=source_origin, source_state=source_state
+            )
         elif action in {"note_save", "preference_save", "impression_save"}:
             if umo in owner.running or umo in owner.chat_tasks:
                 raise ValueError("正在执行或整理，请稍后修改关于你的记录")
@@ -1177,6 +1213,10 @@ class CompanionPageAPI:
                     if work.get("id") == item["work_id"]:
                         work["shared"] = item["status"]
                         break
+                else:
+                    owner.states[umo].setdefault("work_shares", {})[item["work_id"]] = (
+                        item["status"]
+                    )
             try:
                 await owner.save()
             finally:

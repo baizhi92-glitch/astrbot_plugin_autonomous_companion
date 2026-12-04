@@ -2,7 +2,7 @@
 
 import hashlib
 
-from astrbot.core.cron.events import CronMessageEvent
+from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
 from astrbot.core.platform.message_session import MessageSession
 
 from .library import text_content_hash
@@ -40,11 +40,15 @@ async def sync_companion_library(owner, umo):
         if platform is None:
             state["companion_library_status"] = "对应平台未加载，无法确定作品人格"
             return 0
-        event = CronMessageEvent(
-            context=owner.context, session=session, message="只读同步作品库"
+        event = AgentWakeupEvent(
+            context=owner.context,
+            session=session,
+            platform_meta=platform.meta(),
+            prompt="只读同步作品库",
+            source="plugin",
+            source_id="astrbot_plugin_autonomous_companion",
         )
-        event.platform_meta = platform.meta()
-        event.platform = platform.meta()
+        event.platform = event.platform_meta
         event.message_obj.self_id = (
             state.get("identity", {}).get("bot_id") or platform.client_self_id
         )

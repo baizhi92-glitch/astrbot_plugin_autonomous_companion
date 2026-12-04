@@ -176,7 +176,7 @@ def register_local_work(state, path, producer, title="", status=None):
     return True
 
 
-async def archive_local_media(state, sources, producer, *, origin):
+async def archive_local_media(state, sources, producer, *, origin, digests=None):
     """Copy indexed or dispatched local media into durable plugin storage.
 
     Args:
@@ -184,6 +184,7 @@ async def archive_local_media(state, sources, producer, *, origin):
         sources: Filesystem paths or local file URIs from actual output.
         producer: Source used for a newly registered work.
         origin: Exact conversation origin for storage separation.
+        digests: Optional collector for verified media hashes, including unchanged copies.
 
     Returns:
         Number of output rows backed by a verified copy.
@@ -282,8 +283,12 @@ async def archive_local_media(state, sources, producer, *, origin):
                 and work.get("source_stamp") == stamp
                 and Path(work["path"]).is_file()
             ):
+                if digests is not None and work.get("content_hash"):
+                    digests.add(work["content_hash"])
                 continue
             target, size, digest = await asyncio.to_thread(copy, source)
+            if digests is not None:
+                digests.add(digest)
             if any(row is work for row in state.get("work_library", [])):
                 work.update(
                     path=str(target),
@@ -332,14 +337,8 @@ async def discover_text_works(owner, umo):
         if isinstance(value, str) and value.strip() and Path(value).is_absolute()
     )
     if conv and platform:
-        (
-            persona_id,
-            _,
-            _,
-            _,
-        ) = await owner.context.persona_manager.resolve_selected_persona(
+        persona_id, _, _ = await owner.context.persona_manager.resolve_selected_persona(
             umo=umo,
-            conversation_persona_id=conv.persona_id,
             platform_name=platform.meta().name,
         )
         if (

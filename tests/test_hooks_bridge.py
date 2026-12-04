@@ -109,7 +109,7 @@ async def test_hook_respects_switch():
 
 
 def test_notification_hooks_switch():
-    assert make_plugin().notification_hooks is module.MAIN_AGENT_HOOKS
+    assert isinstance(make_plugin().notification_hooks, module.MainAgentHooks)
     assert make_plugin(expose_plugin_hooks=False).notification_hooks is None
 
 

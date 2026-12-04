@@ -9,14 +9,13 @@ import asyncio
 import dataclasses
 import importlib
 import json
-import os
 import platform
 import re
 import sys
 import time
-from types import SimpleNamespace
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from astrbot.api.star import StarTools
 from astrbot.core.platform.platform import PlatformStatus
@@ -174,7 +173,11 @@ def _missing_scope_helpers(meta) -> list:
         return ["core.memory_scope 无法导入（" + type(exc).__name__ + "）"]
     return [
         name
-        for name in ("adapter_access", "is_event_memory_allowed", "resolve_memory_scope")
+        for name in (
+            "adapter_access",
+            "is_event_memory_allowed",
+            "resolve_memory_scope",
+        )
         if not callable(getattr(scope_module, name, None))
     ]
 
@@ -186,9 +189,12 @@ def _version() -> str:
         The declared version, or "unknown" when it cannot be read.
     """
     try:
-        for line in Path(__file__).with_name("metadata.yaml").read_text(
-            encoding="utf-8"
-        ).splitlines():
+        for line in (
+            Path(__file__)
+            .with_name("metadata.yaml")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        ):
             if line.strip().startswith("version:"):
                 return line.split(":", 1)[1].strip()
     except OSError:
@@ -319,8 +325,8 @@ def _short_stamp(value) -> str:
     except ValueError:
         pass
     try:
-        return datetime.fromtimestamp(float(text)).astimezone().strftime(
-            "%m-%d %H:%M:%S"
+        return (
+            datetime.fromtimestamp(float(text)).astimezone().strftime("%m-%d %H:%M:%S")
         )
     except (TypeError, ValueError, OSError):
         return text
@@ -489,9 +495,7 @@ def _activity(owner, state) -> dict:
     try:
         from .activity import summary
 
-        info = summary(
-            state, owner.number("activity_half_life_days", 30, 7, 365)
-        )
+        info = summary(state, owner.number("activity_half_life_days", 30, 7, 365))
     except Exception as exc:
         return {"读取失败": type(exc).__name__}
     return {
@@ -519,15 +523,9 @@ def _trim(value, depth: int = 0, limit: int = 4000, items: int = 200):
     if isinstance(value, str):
         if len(value) <= limit:
             return value
-        return (
-            value[:limit]
-            + f"…（截断，原长 {len(value)} 字）…"
-            + value[-500:]
-        )
+        return value[:limit] + f"…（截断，原长 {len(value)} 字）…" + value[-500:]
     if isinstance(value, dict):
-        return {
-            str(k): _trim(v, depth + 1, limit, items) for k, v in value.items()
-        }
+        return {str(k): _trim(v, depth + 1, limit, items) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         kept = [_trim(item, depth + 1, limit, items) for item in value[:items]]
         if len(value) > items:
@@ -592,7 +590,11 @@ def _log_tail(limit: int = 300, scan_bytes: int = 3 * 1024 * 1024) -> dict:
             handle.seek(max(0, size - scan_bytes))
             chunk = handle.read().decode("utf-8", errors="replace")
     except OSError as exc:
-        return {"文件": path.name, "说明": "读取失败：" + type(exc).__name__, "内容": []}
+        return {
+            "文件": path.name,
+            "说明": "读取失败：" + type(exc).__name__,
+            "内容": [],
+        }
     pattern = re.compile(
         r"(autonomous_companion|AutonomousCompanion|我只在乎你|香夜梨"
         r"|livingmemory|LivingMemory|Traceback|ERROR|CRITICAL)",
@@ -918,10 +920,9 @@ async def inspect_runtime(owner):
                 }
             )
             if conv and platform:
-                persona_id, persona, _, _ = await asyncio.wait_for(
+                persona_id, persona, _ = await asyncio.wait_for(
                     owner.context.persona_manager.resolve_selected_persona(
                         umo=umo,
-                        conversation_persona_id=conv.persona_id,
                         platform_name=platform.meta().name,
                     ),
                     5,
@@ -963,23 +964,24 @@ async def inspect_runtime(owner):
             memory_state = "error"
         else:
             memory_state = "waiting"
-        detail = "；".join(
-            part
-            for part in (
-                conclusion,
-                "接口：" + str(probe["接口"]) if probe.get("接口") else "",
-                "上次读取：" + str(probe["上次读取结果"])
-                if probe.get("上次读取结果")
-                else "",
-                "上次说明：" + str(probe["上次接口说明"])
-                if probe.get("上次接口说明")
-                else "",
+        detail = (
+            "；".join(
+                part
+                for part in (
+                    conclusion,
+                    "接口：" + str(probe["接口"]) if probe.get("接口") else "",
+                    "上次读取：" + str(probe["上次读取结果"])
+                    if probe.get("上次读取结果")
+                    else "",
+                    "上次说明：" + str(probe["上次接口说明"])
+                    if probe.get("上次接口说明")
+                    else "",
+                )
+                if part
             )
-            if part
-        ) or "尚未执行，首次主动或预览后可确认"
-        checks.append(
-            {"name": "记忆读取", "status": memory_state, "detail": detail}
+            or "尚未执行，首次主动或预览后可确认"
         )
+        checks.append({"name": "记忆读取", "status": memory_state, "detail": detail})
         checks.append(
             {
                 "name": "陪伴适配",
