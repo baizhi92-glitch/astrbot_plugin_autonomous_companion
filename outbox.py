@@ -18,17 +18,116 @@ from .creative_artifacts import (
 from .library import normalized_work_body, read_library_image, read_library_text
 
 
-def recent_share_works(state, origin, cid, now):
-    """Select a few finished, locally authored text works for optional sharing.
+def shared_finished_works(states, origin):
+    """Yield visible, verified finished manuscripts and generated images.
+
+    Args:
+        states: Source catalogues indexed by conversation origin.
+        origin: Recipient whose local entries take precedence.
+
+    Yields:
+        Pairs of source origin and original work row.
+    """
+    local_ids = {row["id"] for row in states.get(origin, {}).get("work_library", [])}
+    root = Path(StarTools.get_data_dir("astrbot_plugin_autonomous_companion")).resolve()
+    for source, state in states.items():
+        if source == origin:
+            continue
+        archived = state.get("library_archived", {})
+        removed = state.get("library_removed", {})
+        for row in state.get("work_library", []):
+            identifier = row["id"]
+            if (
+                identifier in local_ids
+                or identifier in removed
+                or "id:" + identifier in archived
+                or "hash:" + (row.get("content_hash") or "") in archived
+                or "inline_content" in row
+            ):
+                continue
+            path = Path(row.get("path") or "")
+            try:
+                limit = 1024 * 1024
+                if (
+                    row.get("kind") == "image"
+                    and row.get("producer") == "run_template"
+                    and row.get("archive_status") == "saved"
+                ):
+                    if (
+                        path.parent != root / "images"
+                        or path.resolve() != path
+                        or path.suffix.lower() not in {".png", ".jpg", ".webp", ".gif"}
+                        or path.stem != row.get("content_hash")
+                    ):
+                        continue
+                    limit = 20 * 1024 * 1024
+                elif row.get("kind") == "text" and row.get("status") == "finished":
+                    if (
+                        row.get("producer") == CREATIVE_ARTIFACT_TOOL
+                        and path.suffix.lower() == ".md"
+                    ):
+                        resolve_creative_artifact_path(path, source)
+                    elif row.get("producer") in {
+                        "autonomous_save_work",
+                        "chapter_compilation",
+                    }:
+                        folder = (
+                            root
+                            / "works"
+                            / hashlib.sha256(source.encode()).hexdigest()[:16]
+                        )
+                        if (
+                            path.parent not in {folder, folder / "drafts"}
+                            or path.resolve() != path
+                            or path.suffix.lower() not in {".md", ".txt"}
+                        ):
+                            continue
+                    else:
+                        continue
+                else:
+                    continue
+                if (
+                    not path.is_file()
+                    or path.stat().st_nlink > 1
+                    or path.stat().st_size > limit
+                ):
+                    continue
+            except (ValueError, OSError, RuntimeError):
+                continue
+            local_ids.add(identifier)
+            yield source, row
+
+
+def share_status(state, row, *, foreign=False):
+    """Describe submission evidence for this recipient, never another one."""
+    if state.get("dispatched_work_hashes", {}).get(row.get("content_hash")) == "sent":
+        return "sent"
+    receipt = state.get("work_shares", {}).get(row["id"])
+    if receipt in {"sent", "uncertain", "sending"}:
+        return receipt
+    for item in reversed(state.get("outbox", [])):
+        if item.get("work_id") == row["id"] and item.get("status") in {
+            "sent",
+            "uncertain",
+            "sending",
+            "pending",
+        }:
+            return item["status"]
+    return "unknown" if foreign else row.get("shared", "unknown")
+
+
+def recent_share_works(state, origin, cid, now, *, states=None):
+    """Select verified manuscripts and generated images for optional sharing.
 
     Args:
         state: Current target's catalogue and dispatch records.
         origin: Exact target origin used to validate owned files.
         cid: Current conversation identifier for legacy dispatch matching.
         now: Current Unix timestamp.
+        states: Optional source catalogues for shared works.
 
     Returns:
-        Candidate IDs mapped to titles and verified work bodies.
+        Candidate IDs mapped to titles and verified text or image references.
     """
     marks = state.get("library_archived", {})
     removed = state.get("library_removed", {})
@@ -37,13 +136,18 @@ def recent_share_works(state, origin, cid, now):
         for row in state.get("outbox", [])
         if row.get("status") in {"pending", "sending", "sent", "uncertain"}
     }
-    works = state.get("work_library", [])
+    works = [(origin, row) for row in state.get("work_library", [])]
+    if states:
+        works.extend(shared_finished_works(states, origin))
     suppressed = {"sent", "sending", "uncertain"}
     shared_hashes = {
         row["content_hash"]
-        for row in works
+        for source, row in works
         if row.get("content_hash")
-        and (row.get("shared") in suppressed or row.get("id") in sent)
+        and (
+            share_status(state, row, foreign=source != origin) in suppressed
+            or row.get("id") in sent
+        )
     }
     dispatches = [
         row.get("text") or ""
@@ -51,13 +155,26 @@ def recent_share_works(state, origin, cid, now):
         if row.get("cid") == cid
     ]
     candidates = {}
-    folder = None
-    for row in sorted(works, key=lambda row: row.get("modified_at") or 0, reverse=True):
-        if (
-            row.get("producer") not in {"autonomous_save_work", CREATIVE_ARTIFACT_TOOL}
-            or row.get("status") != "finished"
-            or row.get("kind") != "text"
-            or not now - 7 * 86400 <= (row.get("modified_at") or 0) <= now
+    for source, row in sorted(
+        works, key=lambda pair: pair[1].get("modified_at") or 0, reverse=True
+    ):
+        image = (
+            row.get("kind") == "image"
+            and row.get("producer") == "run_template"
+            and row.get("archive_status") == "saved"
+        )
+        if (row.get("modified_at") or 0) > now or not (
+            image
+            or (
+                row.get("producer")
+                in {
+                    "autonomous_save_work",
+                    "chapter_compilation",
+                    CREATIVE_ARTIFACT_TOOL,
+                }
+                and row.get("status") == "finished"
+                and row.get("kind") == "text"
+            )
         ):
             continue
         identifier, title, digest = (
@@ -70,7 +187,7 @@ def recent_share_works(state, origin, cid, now):
             or not title
             or identifier in removed
             or identifier in sent
-            or row.get("shared") in suppressed
+            or share_status(state, row, foreign=source != origin) in suppressed
             or "id:" + identifier in marks
             or (digest and "hash:" + digest in marks)
             or digest in shared_hashes
@@ -78,22 +195,47 @@ def recent_share_works(state, origin, cid, now):
             continue
         try:
             path = Path(row.get("path") or "")
+            if image:
+                root = (
+                    Path(
+                        StarTools.get_data_dir("astrbot_plugin_autonomous_companion")
+                    ).resolve()
+                    / "images"
+                )
+                if (
+                    path.parent != root
+                    or path.resolve() != path
+                    or path.suffix.lower() not in {".png", ".jpg", ".webp", ".gif"}
+                    or path.stem != digest
+                    or not path.is_file()
+                    or path.stat().st_nlink > 1
+                    or path.stat().st_size > 20 * 1024 * 1024
+                ):
+                    continue
+                candidates[identifier] = {
+                    "title": title,
+                    "body": "",
+                    "image": True,
+                    "foreign": source != origin,
+                    "path": str(path),
+                    "sha256": digest,
+                }
+                if len(candidates) == 3:
+                    break
+                continue
             if row["producer"] == CREATIVE_ARTIFACT_TOOL:
                 if path.suffix.lower() != ".md":
                     continue
-                resolve_creative_artifact_path(path, origin)
+                resolve_creative_artifact_path(path, source)
             else:
-                if folder is None:
-                    scope = hashlib.sha256(origin.encode()).hexdigest()[:16]
-                    folder = (
-                        Path(
-                            StarTools.get_data_dir(
-                                "astrbot_plugin_autonomous_companion"
-                            )
-                        ).resolve()
-                        / "works"
-                        / scope
-                    )
+                scope = hashlib.sha256(source.encode()).hexdigest()[:16]
+                folder = (
+                    Path(
+                        StarTools.get_data_dir("astrbot_plugin_autonomous_companion")
+                    ).resolve()
+                    / "works"
+                    / scope
+                )
                 if (
                     path.parent not in {folder, folder / "drafts"}
                     or path.resolve() != path
@@ -102,7 +244,12 @@ def recent_share_works(state, origin, cid, now):
                 ):
                     continue
             body = normalized_work_body(
-                read_library_text(state, identifier, origin=origin), title
+                read_library_text(
+                    state if source == origin else states[source],
+                    identifier,
+                    origin=source,
+                ),
+                title,
             )
         except (ValueError, OSError, KeyError, RuntimeError):
             continue
@@ -111,6 +258,8 @@ def recent_share_works(state, origin, cid, now):
         if any(body in text or f"《{title}》" in text for text in dispatches):
             continue
         candidates[identifier] = {"title": title, "body": body}
+        if source != origin:
+            candidates[identifier]["foreign"] = True
         if len(candidates) == 3:
             break
     return candidates
@@ -129,14 +278,25 @@ class DispatchOutcome:
         return bool(self.segments) and len(self.sent) == len(self.segments)
 
 
-def enqueue_work(state, identifier, *, origin=None):
+def enqueue_work(state, identifier, *, origin=None, source_state=None):
     work = next(
-        (w for w in state.get("work_library", []) if w["id"] == identifier), None
+        (
+            w
+            for w in (state if source_state is None else source_state).get(
+                "work_library", []
+            )
+            if w["id"] == identifier
+        ),
+        None,
     )
     if work is None:
         raise ValueError("作品不存在，请刷新")
     box = state.setdefault("outbox", [])
-    if any(
+    if state.get("work_shares", {}).get(identifier) in {
+        "sending",
+        "sent",
+        "uncertain",
+    } or any(
         item.get("work_id") == identifier
         and item["status"] in {"pending", "sending", "sent", "uncertain"}
         for item in box

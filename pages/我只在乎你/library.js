@@ -180,7 +180,7 @@ function renderWorks(openWorkId) {
   }
   const archiveMarks = s.state.library_archived || {};
   const library = uniqueLibrary(s.state.work_library || [], archiveMarks);
-  const selectable = new Set(library.filter(item => item.kind === "text" && !item.compilation).map(item => item.id));
+  const selectable = new Set(library.filter(item => item.kind === "text" && !item.compilation && !item.shared_catalogue).map(item => item.id));
   for (const id of compileSelection) if (!selectable.has(id)) compileSelection.delete(id);
   const series = workSeriesIndex(library);
   const archivedCount = library.filter(item => isWorkArchived(item, archiveMarks)).length;
@@ -260,6 +260,9 @@ function renderWorks(openWorkId) {
     const kind = workKinds[item.display_kind] || "作品";
     const source = workSourceLabels[item.producer] || item.producer || "来源未记录";
     const status = item.status === "finished" ? "完稿" : item.status === "drafting" ? "草稿" : "";
+    const confirmedShare = item.records.some(row => row.share_status === "sent");
+    const shareState = confirmedShare ? "sent" : ["uncertain", "sending", "pending"].find(status => item.records.some(row => row.share_status === status));
+    const shareLabel = ({sent: "已分享", uncertain: "分享待确认", sending: "分享中", pending: "待分享"})[shareState] || "无分享记录";
     const date = item.modified_at ? new Date(item.modified_at * 1000) : null;
     const dateStr = date && Number.isFinite(date.getTime()) ? date.toLocaleDateString() : "";
     const usable = ["local", "inline", "remote"].includes(item.availability);
@@ -282,6 +285,8 @@ function renderWorks(openWorkId) {
             <span class="work-kind">${kind}</span>
             <span class="works-source">${escapeHTML(source)}${item.records.length > 1 ? ` · ${item.records.length} 条来源` : ""}</span>
             ${status ? `<span class="pill ${item.status === "finished" ? "gold" : ""}">${status}</span>` : ""}
+            ${item.shared_catalogue ? '<span class="pill">共享作品</span>' : ""}
+            ${!isDraft ? `<span class="pill ${confirmedShare ? "ok" : shareState ? "warn" : ""}" title="当前对象的分享状态">${shareLabel}</span>` : ""}
             ${item.archive_status === "saved" && item.availability === "local" ? '<span class="pill ok">已备份</span>' : ""}
             ${Number.isFinite(item.media_duration) && item.media_duration > 0 ? `<span class="pill">${item.media_duration.toFixed(1)} 秒</span>` : ""}
             ${series.get(item.id)?.sections?.length ? `<span class="pill">含编号 ${escapeHTML(series.get(item.id).sections.join("、"))}</span>` : ""}
@@ -295,11 +300,11 @@ function renderWorks(openWorkId) {
           <div class="actions" role="group" aria-label="作品操作">
             ${selectable.has(item.id) ? `<label class="check works-compile-check"><input type="checkbox" data-compile-id="${id}" ${compileSelection.has(item.id) ? "checked" : ""}><span>选择此项合订</span></label>` : ""}
             ${isDraft ? `<button data-finalize-draft="${id}" type="button" class="btn-small btn-primary">定稿</button>` : ""}
-            ${usable ? `<button data-share="${id}" type="button" class="btn-small btn-rose">加入成果箱</button>` : ""}
+            ${usable && !isDraft && !shareState && s.active ? `<button data-share="${id}" type="button" class="btn-small btn-rose">加入成果箱</button>` : ""}
             ${item.kind === "image" && item.availability === "remote" ? `<button data-save-image="${id}" type="button" class="btn-small">补存本地图片</button>` : ""}
             ${item.availability === "local" ? `<button data-download="${id}" type="button" class="btn-small">下载原文件</button>` : ""}
-            <button data-organize="${id}" type="button" class="btn-small">${showArchivedWorks ? "恢复到作品库" : "移出作品库"}</button>
-            ${showArchivedWorks && !(item.kind === "image" && item.aliases.length > 1) ? `<button data-delete-work="${id}" type="button" class="btn-small btn-danger">彻底删除</button>` : ""}
+            ${!item.shared_catalogue ? `<button data-organize="${id}" type="button" class="btn-small">${showArchivedWorks ? "恢复到作品库" : "移出作品库"}</button>` : ""}
+            ${!item.shared_catalogue && showArchivedWorks && !(item.kind === "image" && item.aliases.length > 1) ? `<button data-delete-work="${id}" type="button" class="btn-small btn-danger">彻底删除</button>` : ""}
             ${item.chapter_ids?.length && !showArchivedWorks ? `<button data-archive-chapters="${id}" type="button" class="btn-small">收起已合订章节</button>` : ""}
           </div>
           ${isDraft ? `<details class="work works-history"><summary>草稿版本记录</summary><div class="works-history-body" aria-live="polite"></div></details>` : ""}
@@ -478,7 +483,8 @@ function renderWorks(openWorkId) {
     const share = details.querySelector("[data-share]");
     const saveImage = details.querySelector("[data-save-image]");
     if (saveImage) saveImage.onclick = () => perform({ umo: s.umo, action: "work_archive_image", id: item.id });
-    details.querySelector("[data-organize]").onclick = async () => {
+    const organize = details.querySelector("[data-organize]");
+    if (organize) organize.onclick = async () => {
       if (!showArchivedWorks && !await pageConfirm("移出此作品及重复副本？可从“已移出”恢复，原文件和陪伴库不删除。")) return;
       perform({ umo: s.umo, action: showArchivedWorks ? "work_restore" : "work_archive", ids: item.aliases });
     };

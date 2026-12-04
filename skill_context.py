@@ -1,6 +1,8 @@
 """Load the same skill catalogue used by normal AstrBot conversations."""
 
+from astrbot.core.resource_settings import selected_members
 from astrbot.core.skills.skill_manager import SkillManager, build_skills_prompt
+from astrbot.core.star.agent_capabilities import filter_skills
 
 
 async def load_skill_context(owner, event, persona):
@@ -14,29 +16,39 @@ async def load_skill_context(owner, event, persona):
     Returns:
         Native skill catalogue prompt and names exposed to the current round.
     """
-    from astrbot.core.astr_main_agent import (
-        _filter_skills_for_current_config,
-        _get_workspace_path_for_umo,
-    )
-
     config = owner.context.get_config(event.unified_msg_origin)
     settings = dict(config.get("provider_settings", {}))
     settings["plugin_set"] = config.get("plugin_set", ["*"])
+    settings["disabled_plugins"] = config.get("disabled_plugins", [])
     runtime = settings.get("computer_use_runtime", "none")
     manager = SkillManager()
-    skills = _filter_skills_for_current_config(
-        manager.list_skills(active_only=True, runtime=runtime), settings
+    skills = filter_skills(
+        manager.list_skills(active_only=True, runtime=runtime, include_same_names=True),
+        settings,
     )
     allowed = persona.get("skills")
+    explicit = set()
     if allowed is not None:
-        skills = [skill for skill in skills if skill.name in allowed]
-    if runtime == "local" and allowed != []:
-        root = await _get_workspace_path_for_umo(
-            event.unified_msg_origin, owner.context
+        selected = set(
+            selected_members(allowed, "skill", (skill.resource_ref for skill in skills))
         )
+        explicit = {ref.name for ref in selected if not isinstance(ref, str)}
+        skills = [
+            skill
+            for skill in skills
+            if skill.resource_ref in selected
+            or (skill.name not in explicit and skill.name in selected)
+        ]
+    if runtime == "local" and allowed != []:
+        from astrbot.core.astr_agent_runtime.main_agent.workspace import (
+            resolve_workspace_path,
+        )
+
+        root = await resolve_workspace_path(event.unified_msg_origin, owner.context)
         merged = {skill.name: skill for skill in skills}
         for skill in manager.list_workspace_skills(root):
-            merged[skill.name] = skill
+            if skill.name not in explicit:
+                merged[skill.name] = skill
         skills = [merged[name] for name in sorted(merged)]
     if not skills:
         return "", []

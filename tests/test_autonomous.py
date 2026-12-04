@@ -80,6 +80,7 @@ def make_plugin():
 @pytest.mark.asyncio
 async def test_generated_image_archive_survives_producer_offline(tmp_path, monkeypatch):
     import base64
+
     from data.plugins.astrbot_plugin_autonomous_companion import library
 
     monkeypatch.setattr(library.StarTools, "get_data_dir", lambda _: tmp_path)
@@ -719,7 +720,7 @@ async def test_optional_work_sharing_uses_existing_chat_and_dispatch_receipts(
     event.send.side_effect = send
     await plugin.turn(origin)
     decision_prompt = plugin.context.llm_generate.call_args.kwargs["prompt"]
-    assert "近期定稿，可选话题" in decision_prompt
+    assert "作品库定稿，可选话题" in decision_prompt
     assert "私稿" not in decision_prompt and "归档" not in decision_prompt
     assert not state.get("outbox")
     if case in {"stale", "missing_fields"}:
@@ -745,6 +746,86 @@ async def test_optional_work_sharing_uses_existing_chat_and_dispatch_receipts(
         event.send.assert_not_awaited()
         assert not state.get("pending_message")
         assert state["work_library"][0]["shared"] == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["full", "image"])
+async def test_shared_work_is_delivered_once_per_recipient(tmp_path, monkeypatch, mode):
+    import hashlib
+
+    from data.plugins.astrbot_plugin_autonomous_companion import outbox
+
+    plugin, state, event = make_plugin()
+    origin = event.unified_msg_origin
+    source = "other:FriendMessage:2"
+    source_state = plugin.states[source] = plugin.new_state()
+    monkeypatch.setattr(outbox.StarTools, "get_data_dir", lambda _: tmp_path)
+    folder = tmp_path / "works" / hashlib.sha256(source.encode()).hexdigest()[:16]
+    folder.mkdir(parents=True)
+    for title, producer, status in [
+        ("成稿", "autonomous_save_work", "finished"),
+        ("私稿", "autonomous_save_work", "drafting"),
+        ("参考", "safe_read", "finished"),
+    ]:
+        path = folder / f"{title}.txt"
+        path.write_text(title + "\n\n这是原文。", encoding="utf-8")
+        module.register_local_work(
+            source_state, str(path), producer, title, status=status
+        )
+    work = source_state["work_library"][0]
+    if mode == "image":
+        import base64
+
+        raw = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6mQAAAAASUVORK5CYII="
+        )
+        digest = hashlib.sha256(raw).hexdigest()
+        path = tmp_path / "images" / (digest + ".png")
+        path.parent.mkdir()
+        path.write_bytes(raw)
+        work.update(
+            kind="image",
+            producer="run_template",
+            archive_status="saved",
+            path=str(path),
+            content_hash=digest,
+        )
+    work["shared"] = "sent"
+    assert list(outbox.shared_finished_works(plugin.states, origin)) == [(source, work)]
+    assert outbox.share_status(state, work, foreign=True) == "unknown"
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text=json.dumps({"action": "chat", "task": "聊聊作品"})
+    )
+    plugin.context.tool_loop_agent.return_value = SimpleNamespace(
+        completion_text=json.dumps(
+            {
+                "message": "读读《成稿》吧。",
+                "share_work_id": work["id"],
+                "share_mode": mode,
+            }
+        )
+    )
+
+    async def send(chain, *, outcome):
+        outcome.segments = [chain]
+        outcome.sent = [chain.chain[0].text]
+
+    event.send.side_effect = send
+    await plugin.turn(origin)
+    chain = event.send.call_args.args[0].chain
+    if mode == "image":
+        from astrbot.core.message.components import Image
+
+        assert isinstance(chain[-1], Image)
+    else:
+        assert chain[0].text.endswith("这是原文。")
+    assert not state.get("work_library")
+    assert outbox.share_status(state, work, foreign=True) == "sent"
+    assert not outbox.recent_share_works(
+        state, origin, event.cid, time.time(), states=plugin.states
+    )
+    assert outbox.share_status({}, work, foreign=True) == "unknown"
+    assert work["shared"] == "sent"
 
 
 @pytest.mark.asyncio
@@ -818,8 +899,8 @@ async def test_dashboard_controls_only_interrupt_the_selected_project():
 
 def test_dispatch_context_is_bounded_and_current_conversation_only():
     from data.plugins.astrbot_plugin_autonomous_companion.dialogue_context import (
-        remember_dispatch,
         dispatched_context,
+        remember_dispatch,
     )
 
     _, state, event = make_plugin()
@@ -1025,8 +1106,9 @@ def test_fenced_control_is_accepted():
 
 @pytest.mark.asyncio
 async def test_web_action_uses_real_astrbot_request_json_contract():
-    from astrbot.api.web import PluginRequest, bind_request_context
     from starlette.requests import Request
+
+    from astrbot.api.web import PluginRequest, bind_request_context
 
     plugin, state, event = make_plugin()
     payload = json.dumps(
@@ -1259,9 +1341,9 @@ async def test_prepare_reads_scoped_memory_and_real_platform_identity():
     plugin, state, _ = make_plugin()
     del plugin.prepare
     state["identity"] = {"user_id": "123", "user_name": "user", "bot_id": "bot"}
-    platform_meta = module.CronMessageEvent.__init__.__globals__["PlatformMetadata"](
-        name="aiocqhttp", id="test", description="test"
-    )
+    from astrbot.core.platform.platform_metadata import PlatformMetadata
+
+    platform_meta = PlatformMetadata(name="aiocqhttp", id="test", description="test")
     platform = SimpleNamespace(
         status=module.PlatformStatus.RUNNING,
         meta=lambda: platform_meta,
@@ -1279,7 +1361,6 @@ async def test_prepare_reads_scoped_memory_and_real_platform_identity():
             return_value=(
                 "persona",
                 {"prompt": "actual persona", "tools": None},
-                None,
                 False,
             )
         )
@@ -3921,8 +4002,8 @@ async def test_deleted_project_is_not_recreated_by_old_model_context():
 
 def test_cancelled_task_cannot_reappear_in_future_plan():
     from data.plugins.astrbot_plugin_autonomous_companion.cancellations import (
-        remember_cancellation,
         clear_cancelled_work,
+        remember_cancellation,
     )
 
     state = {
@@ -4142,12 +4223,12 @@ async def test_real_library_work_can_be_added_to_outbox(tmp_path):
 
 @pytest.mark.asyncio
 async def test_reference_outbox_sends_code_as_file_and_deduplicates(tmp_path):
+    from data.plugins.astrbot_plugin_autonomous_companion.library import (
+        register_local_work,
+    )
     from data.plugins.astrbot_plugin_autonomous_companion.outbox import (
         enqueue_work,
         output_chain,
-    )
-    from data.plugins.astrbot_plugin_autonomous_companion.library import (
-        register_local_work,
     )
 
     plugin, state, _ = make_plugin()
@@ -4175,6 +4256,7 @@ async def test_reference_outbox_fails_if_source_disappears():
 @pytest.mark.asyncio
 async def test_gallery_reads_cached_image_through_indexed_id(tmp_path, monkeypatch):
     import hashlib
+
     from data.plugins.astrbot_plugin_autonomous_companion import library
 
     monkeypatch.setattr(library.StarTools, "get_data_dir", lambda _: tmp_path)
@@ -4192,6 +4274,7 @@ async def test_gallery_reads_cached_image_through_indexed_id(tmp_path, monkeypat
 @pytest.mark.asyncio
 async def test_text_discovery_runs_without_manual_rescan(tmp_path, monkeypatch):
     import hashlib
+
     from data.plugins.astrbot_plugin_autonomous_companion import library
 
     plugin, state, event = make_plugin()
@@ -4230,7 +4313,7 @@ async def test_legacy_work_root_is_found_when_persona_name_changes(
         return_value=SimpleNamespace(persona_id=None)
     )
     plugin.context.persona_manager = SimpleNamespace(
-        resolve_selected_persona=AsyncMock(return_value=("白香夜梨", {}, None, False))
+        resolve_selected_persona=AsyncMock(return_value=("白香夜梨", {}, False))
     )
     assert await library.discover_text_works(plugin, event.unified_msg_origin) == 1
     assert state["work_library"][0]["kind"] == "text"
@@ -4281,8 +4364,8 @@ async def test_companion_bookshelf_sync_displays_body_without_changing_host():
 def test_general_library_indexes_script_image_and_program_bundle(tmp_path):
     from data.plugins.astrbot_plugin_autonomous_companion.library import (
         catalogue_receipt,
-        read_library_text,
         download_library_file,
+        read_library_text,
     )
 
     script = tmp_path / "tool.py"
@@ -4525,8 +4608,8 @@ def test_delivered_image_does_not_verify_an_unfinished_contract():
 
 def test_generic_contract_requires_each_tool_goal_not_unrelated_success():
     from data.plugins.astrbot_plugin_autonomous_companion.execution_proof import (
-        validate_contract,
         execution_verdict,
+        validate_contract,
     )
 
     contract = validate_contract(
@@ -4638,8 +4721,8 @@ async def test_authored_dialogue_is_not_rewritten_out_of_sync_with_plan():
 @pytest.mark.asyncio
 async def test_generated_artifact_is_task_bound_and_sent_only_once():
     from data.plugins.astrbot_plugin_autonomous_companion.artifacts import (
-        register_artifacts,
         SendArtifactTool,
+        register_artifacts,
     )
 
     plugin, state, event = make_plugin()
@@ -4767,8 +4850,8 @@ def test_same_task_wording_new_checkpoint_has_different_identity():
 
 def test_checkpoint_exact_task_and_conversation_isolation():
     from data.plugins.astrbot_plugin_autonomous_companion.checkpoint import (
-        save_checkpoint,
         resume_checkpoint,
+        save_checkpoint,
     )
 
     event = SimpleNamespace(
@@ -5623,6 +5706,55 @@ async def test_ordinary_chat_result_media_is_not_automatically_archived(
         item.get("producer") == "actual_output_dispatch"
         for item in state["work_library"]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("submitted", [True, False])
+async def test_proactive_media_shares_only_after_submission(
+    tmp_path, monkeypatch, submitted
+):
+    import hashlib
+
+    from astrbot.api.message_components import Image
+    from data.plugins.astrbot_plugin_autonomous_companion import library, outbox
+
+    plugin, state, event = make_plugin()
+    monkeypatch.setattr(library.StarTools, "get_data_dir", lambda _: tmp_path / "store")
+    art = tmp_path / "chart.png"
+    raw = b"\x89PNG\r\n\x1a\nchart"
+    art.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    chain = module.MessageChain(chain=[Image.fromFileSystem(str(art))])
+    plugin.context.send_message.return_value = submitted
+    if submitted:
+        await plugin.deliver(event, chain)
+    else:
+        with pytest.raises(RuntimeError, match="No matching platform"):
+            await plugin.deliver(event, chain)
+    work = {"id": "other-copy", "content_hash": digest}
+    assert outbox.share_status(state, work, foreign=True) == (
+        "sent" if submitted else "unknown"
+    )
+    assert outbox.share_status({}, work, foreign=True) == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_proactive_full_text_marks_work_but_title_alone_does_not(tmp_path):
+    plugin, state, event = make_plugin()
+    path = tmp_path / "draft.txt"
+    body = "完整原文不是一句标题，也不能只发正文的一小段就算整件作品已经送达。"
+    path.write_text(body, encoding="utf-8")
+    module.register_local_work(
+        state, str(path), "autonomous_save_work", "完稿", status="finished"
+    )
+    work = state["work_library"][0]
+    plugin.context.send_message.return_value = True
+    await plugin.deliver(event, module.MessageChain().message("我刚写完《完稿》。"))
+    assert work["shared"] == "unknown"
+    await plugin.deliver(
+        event, module.MessageChain().message("给你看《完稿》。\n\n" + body)
+    )
+    assert work["shared"] == "sent"
 
 
 @pytest.mark.asyncio
