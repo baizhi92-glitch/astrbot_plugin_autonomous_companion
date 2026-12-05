@@ -761,6 +761,7 @@ class BudgetTool(FunctionTool):
         ):
             await self.event.owner.check_current(self.event)
         self.event.clear_result()
+        indexed_before = {row.get("id") for row in state.get("work_library", [])}
         deliveries_before = getattr(self.event, "deliveries", 0)
         async for result in FunctionToolExecutor.execute(
             self.wrapped, context, **kwargs
@@ -785,8 +786,13 @@ class BudgetTool(FunctionTool):
                 receipt["result"] = text[:16000]
                 old_work_ids = {item["id"] for item in state.get("work_library", [])}
                 paths = []
-                catalogue_receipt(state, self.name, text, local_outputs=paths)
-                if receipt["status"] in {"verified", "success", "completed"}:
+                if getattr(self.event, "autonomous_strict_tool_results", False):
+                    catalogue_receipt(state, self.name, text, local_outputs=paths)
+                if receipt["status"] in {
+                    "verified",
+                    "success",
+                    "completed",
+                } and getattr(self.event, "autonomous_strict_tool_results", False):
                     new_image_ids = {
                         item["id"]
                         for item in state.get("work_library", [])
@@ -818,6 +824,13 @@ class BudgetTool(FunctionTool):
                         ),
                         new_image_ids,
                     )
+                if getattr(self.event, "autonomous_strict_tool_results", False):
+                    for work in state.get("work_library", []):
+                        if (
+                            work.get("id") not in indexed_before
+                            and work.get("producer") == self.name
+                        ):
+                            work["autonomous_only"] = True
                 artifacts = register_artifacts(self.event, self.name, text)
                 save_checkpoint(self.event)
                 self.event.owner.journal(
@@ -871,7 +884,7 @@ class BudgetTool(FunctionTool):
                     )
 
 
-@register("AutonomousCompanion", "local", "我只在乎你：自主心跳与无回复续行", "1.13.17")
+@register("AutonomousCompanion", "local", "我只在乎你：自主心跳与无回复续行", "1.13.18")
 class AutonomousCompanion(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -4663,6 +4676,7 @@ class AutonomousCompanion(Star):
         if (
             outcome.complete
             and plain_output
+            and getattr(event, "autonomous_strict_tool_results", False)
             and getattr(chain, "type", None) != "tool_call"
         ):
             # Segment boundaries can trim whitespace; compare the complete body, not a title or snippet.
@@ -4742,7 +4756,11 @@ class AutonomousCompanion(Star):
             for part in chain.chain
         )
         # Preserve local media before the adapter can consume or remove a temp file.
-        digests = await self.archive_message_media(event, chain)
+        digests = (
+            await self.archive_message_media(event, chain)
+            if getattr(event, "autonomous_strict_tool_results", False)
+            else set()
+        )
         await self.check_current(event, dispatch=True)
         if exhausted(self, event.state, "messages", "daily_message_limit", 200):
             raise RuntimeError("Daily message budget exhausted")
@@ -4768,6 +4786,7 @@ class AutonomousCompanion(Star):
         if not submitted:
             await self.save()
             raise RuntimeError("No matching platform for proactive dispatch")
+        is_autonomous = getattr(event, "autonomous_strict_tool_results", False)
         for part in chain.chain:
             source = getattr(part, "file_", None) or getattr(part, "file", None)
             if not isinstance(source, str):
@@ -4785,13 +4804,15 @@ class AutonomousCompanion(Star):
             except (OSError, RuntimeError):
                 continue
             works = event.state.get("work_library", [])
-            if not any(work.get("path") == resolved for work in works):
+            if is_autonomous and not any(
+                work.get("path") == resolved for work in works
+            ):
                 register_local_work(event.state, str(path), "actual_output_dispatch")
-            if getattr(chain, "type", None) != "tool_call":
+            if is_autonomous and getattr(chain, "type", None) != "tool_call":
                 for work in event.state.get("work_library", []):
                     if work.get("path") == resolved:
                         work["shared"] = "sent"
-        if digests and getattr(chain, "type", None) != "tool_call":
+        if is_autonomous and digests and getattr(chain, "type", None) != "tool_call":
             event.state.setdefault("dispatched_work_hashes", {}).update(
                 dict.fromkeys(digests, "sent")
             )
@@ -5430,6 +5451,7 @@ class AutonomousCompanion(Star):
         text = "\n".join(getattr(part, "text", "") for part in tool_result.content)
         if (
             isinstance(state, dict)
+            and getattr(event, "autonomous_strict_tool_results", False)
             and self.config.get("enabled", True)
             and event.unified_msg_origin in self.target_origins()
             and name

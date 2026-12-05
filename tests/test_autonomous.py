@@ -5631,6 +5631,7 @@ async def test_dispatched_local_media_is_registered_into_work_library(
 ):
     """Archive local media before a transport can consume the original."""
     plugin, state, event = make_plugin()
+    event.autonomous_strict_tool_results = True
     from astrbot.api.message_components import File, Image, Record, Video
     from data.plugins.astrbot_plugin_autonomous_companion import library
 
@@ -5699,8 +5700,16 @@ async def test_ordinary_chat_result_media_is_not_automatically_archived(
         for item in state.get("work_library", [])
     )
 
-    # The explicit proactive dispatch path remains responsible for archiving.
+    # Real user-chat dispatches are never treated as autonomous作品保存.
     plugin.context.send_message.return_value = True
+    await plugin.deliver_segment(event, chain)
+    assert not any(
+        item.get("producer") == "actual_output_dispatch"
+        for item in state.get("work_library", [])
+    )
+
+    # Only the plugin's own autonomous dispatch may archive sent output.
+    event.autonomous_strict_tool_results = True
     await plugin.deliver_segment(event, chain)
     assert any(
         item.get("producer") == "actual_output_dispatch"
@@ -5725,6 +5734,7 @@ async def test_proactive_media_shares_only_after_submission(
     art.write_bytes(raw)
     digest = hashlib.sha256(raw).hexdigest()
     chain = module.MessageChain(chain=[Image.fromFileSystem(str(art))])
+    event.autonomous_strict_tool_results = True
     plugin.context.send_message.return_value = submitted
     if submitted:
         await plugin.deliver(event, chain)
@@ -5748,6 +5758,7 @@ async def test_proactive_full_text_marks_work_but_title_alone_does_not(tmp_path)
         state, str(path), "autonomous_save_work", "完稿", status="finished"
     )
     work = state["work_library"][0]
+    event.autonomous_strict_tool_results = True
     plugin.context.send_message.return_value = True
     await plugin.deliver(event, module.MessageChain().message("我刚写完《完稿》。"))
     assert work["shared"] == "unknown"
