@@ -2560,6 +2560,17 @@ def test_unrelated_mentions_never_become_automatic_notes(text, evidence, kind):
         ("我平时用 c2a。", "fact"),
         ("我住在青州。", "fact"),
         ("我朋友养了只叫团子的猫。", "fact"),
+        ("交付表格时先给预览。", "preference"),
+        ("交付表格时，先给预览。", "preference"),
+        ("每次整理资料都保留来源。", "preference"),
+        ("以后优先给可复制的纯文本。", "preference"),
+        ("默认用公制单位。", "preference"),
+        ("When you summarize articles, always include sources.", "preference"),
+        ("我不太喜欢恐怖片。", "interest"),
+        ("我平时爱听游戏原声。", "interest"),
+        ("我算是科幻电影爱好者。", "interest"),
+        ("我通勤时不方便听语音。", "fact"),
+        ("我通常用平板做笔记。", "fact"),
     ],
 )
 def test_clear_long_term_notes_accept_original_sentence_punctuation(text, kind):
@@ -2593,6 +2604,18 @@ def test_clear_long_term_notes_accept_original_sentence_punctuation(text, kind):
         ("今天发图一次就够。", "今天发图一次就够。", "preference"),
         ("记得发文件。", "记得发文件。", "preference"),
         ("以后把这个任务做完。", "以后把这个任务做完。", "preference"),
+        ("以后先改这个项目的图。", "以后先改这个项目的图。", "preference"),
+        ("以后发这首歌时先给歌词。", "以后发这首歌时先给歌词。", "preference"),
+        ("这周，默认用 Markdown。", "默认用 Markdown。", "preference"),
+        ("我不太喜欢恐怖片，不过那是在说电影里的角色。", "我不太喜欢恐怖片", "interest"),
+        ("我挺喜欢科幻片，是吗？", "我挺喜欢科幻片", "interest"),
+        ("我挺喜欢科幻片！？", "我挺喜欢科幻片！", "interest"),
+        ("我平时可能爱听游戏原声。", "我平时可能爱听游戏原声。", "interest"),
+        ("我通勤时不方便听语音。", "我通勤时不方便听语音。", "interest"),
+        ("以后统一把 API key 写在页首。", "以后统一把 API key 写在页首。", "preference"),
+        ("My friend said, I enjoy jazz.", "I enjoy jazz.", "interest"),
+        ("交付表格时，默认用纯文本。", "默认用纯文本。", "preference"),
+        ("拿不准的话，默认用纯文本。", "默认用纯文本。", "preference"),
     ],
 )
 def test_broader_notes_still_require_literal_non_sensitive_statements(
@@ -2853,10 +2876,11 @@ def test_chat_planning_prompt_limits_automatic_note_scope():
     prompt = module.CHAT_PLANNING_PROMPT
     assert "note_updates" in prompt
     assert "preference_updates" not in prompt and "impression_updates" not in prompt
-    assert "用户是陪伴对象，不是助手" in prompt
+    assert "只从 JSON 的 user 字段提取" in prompt
+    assert "assistant、已有 notes 和历史只是背景，不能当新证据" in prompt
     assert "不是长期偏好或个人事实" in prompt
     assert "不要自动删除记录" in prompt
-    assert "保留主语、否定和时间限定" in prompt
+    assert "保留主语、否定、条件和时间限定" in prompt
     assert "每轮最多 3 条改动" in prompt
 
 
