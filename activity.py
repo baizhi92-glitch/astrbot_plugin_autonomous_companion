@@ -5,11 +5,14 @@
 
 import math
 import time
+from datetime import date
 
 HOURS = 24
 DEFAULT_HALF_LIFE_DAYS = 30.0
 # 至少这么多次发言才下结论，样本不足只承认“看不出来”
 MIN_SAMPLES = 6
+MIN_OBSERVED_DAYS = 3
+MIN_EFFECTIVE_SAMPLES = 2.0
 # 一小时占比超过平均值的这么多倍才算“常在线”
 ACTIVE_RATIO = 1.6
 # 低于平均值的这个比例算“几乎不在”
@@ -69,7 +72,9 @@ def decay_factor(elapsed_days: float, half_life_days: float) -> float:
     return 0.5 ** (elapsed_days / half_life)
 
 
-def record(state: dict, at: float | None = None, half_life_days: float = DEFAULT_HALF_LIFE_DAYS) -> dict:
+def record(
+    state: dict, at: float | None = None, half_life_days: float = DEFAULT_HALF_LIFE_DAYS
+) -> dict:
     """Add one inbound message to the histogram, decaying older samples first.
 
     Args:
@@ -84,8 +89,10 @@ def record(state: dict, at: float | None = None, half_life_days: float = DEFAULT
     entry = state.get("activity")
     if not isinstance(entry, dict):
         entry = blank()
-    weekday = _bins(entry.get("weekday"))
-    weekend = _bins(entry.get("weekend"))
+    # Legacy weights counted every message and cannot be converted to date/hour votes.
+    weighted = "observed_days" in entry
+    weekday = _bins(entry.get("weekday") if weighted else None)
+    weekend = _bins(entry.get("weekend") if weighted else None)
     updated_at = entry.get("updated_at") or 0.0
     if updated_at:
         factor = decay_factor((stamp_at - updated_at) / 86400.0, half_life_days)
@@ -93,19 +100,36 @@ def record(state: dict, at: float | None = None, half_life_days: float = DEFAULT
             weekday = [value * factor for value in weekday]
             weekend = [value * factor for value in weekend]
     local = time.localtime(stamp_at)
+    today = date(local.tm_year, local.tm_mon, local.tm_mday).toordinal()
+    observed_days = [
+        day
+        for day in (entry.get("observed_days") or [])
+        if isinstance(day, int) and 0 <= today - day <= 730
+    ]
+    hour_days = _bins(entry.get("hour_days"))
     target = weekday if local.tm_wday < 5 else weekend
-    target[local.tm_hour] += 1.0
+    if hour_days[local.tm_hour] != today:
+        # One vote per date and hour; a burst does not establish a routine.
+        target[local.tm_hour] += 1.0
+        hour_days[local.tm_hour] = today
+    if today not in observed_days:
+        observed_days.append(today)
     samples = int(entry.get("samples") or 0) + 1
     state["activity"] = {
+        **entry,
         "weekday": weekday,
         "weekend": weekend,
         "samples": min(samples, 999999),
         "updated_at": stamp_at,
+        "observed_days": observed_days,
+        "hour_days": hour_days,
     }
     return state["activity"]
 
 
-def _decayed_hours(entry: dict, half_life_days: float, now: float) -> tuple[list[float], list[float]]:
+def _decayed_hours(
+    entry: dict, half_life_days: float, now: float
+) -> tuple[list[float], list[float]]:
     """Return both histograms decayed to the current moment without mutating storage.
 
     Args:
@@ -184,8 +208,12 @@ def _mean_hour(bins: list[float]) -> tuple[float, float] | None:
     total = sum(bins)
     if total <= 0:
         return None
-    sin_sum = sum(value * math.sin(hour / HOURS * 2 * math.pi) for hour, value in enumerate(bins))
-    cos_sum = sum(value * math.cos(hour / HOURS * 2 * math.pi) for hour, value in enumerate(bins))
+    sin_sum = sum(
+        value * math.sin(hour / HOURS * 2 * math.pi) for hour, value in enumerate(bins)
+    )
+    cos_sum = sum(
+        value * math.cos(hour / HOURS * 2 * math.pi) for hour, value in enumerate(bins)
+    )
     angle = math.atan2(sin_sum, cos_sum) % (2 * math.pi)
     concentration = math.hypot(sin_sum, cos_sum) / total
     return angle / (2 * math.pi) * HOURS, concentration
@@ -215,11 +243,20 @@ def _run_weight(run: tuple[int, int], weights: list[float]) -> float:
         The summed weight of the range.
     """
     start, end = run
-    span = weights[start : end + 1] if end >= start else weights[start:] + weights[: end + 1]
+    span = (
+        weights[start : end + 1]
+        if end >= start
+        else weights[start:] + weights[: end + 1]
+    )
     return sum(span)
 
 
-def _rank(runs: list[tuple[int, int]], weights: list[float], limit: int, by_length: bool = False) -> list[tuple[int, int]]:
+def _rank(
+    runs: list[tuple[int, int]],
+    weights: list[float],
+    limit: int,
+    by_length: bool = False,
+) -> list[tuple[int, int]]:
     """Keep the most telling ranges, then put them back in clock order.
 
     Args:
@@ -231,6 +268,7 @@ def _rank(runs: list[tuple[int, int]], weights: list[float], limit: int, by_leng
     Returns:
         At most ``limit`` ranges ordered by start hour.
     """
+
     def score(run):
         return _run_length(*run) if by_length else _run_weight(run, weights)
 
@@ -238,7 +276,11 @@ def _rank(runs: list[tuple[int, int]], weights: list[float], limit: int, by_leng
     return sorted(picked, key=lambda run: run[0])
 
 
-def summary(state: dict, half_life_days: float = DEFAULT_HALF_LIFE_DAYS, now: float | None = None) -> dict:
+def summary(
+    state: dict,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+    now: float | None = None,
+) -> dict:
     """Summarize when the user is usually around.
 
     Args:
@@ -257,11 +299,34 @@ def summary(state: dict, half_life_days: float = DEFAULT_HALF_LIFE_DAYS, now: fl
     hours = [weekday[hour] + weekend[hour] for hour in range(HOURS)]
     samples = int(entry.get("samples") or 0)
     total = sum(hours)
+    day_type = ""
+    if "observed_days" in entry:
+        local = time.localtime(current)
+        today = date(local.tm_year, local.tm_mon, local.tm_mday).toordinal()
+        days = {
+            day
+            for day in (entry.get("observed_days") or [])
+            if isinstance(day, int) and 0 <= today - day <= half_life_days * 2
+        }
+        today_is_weekend = local.tm_wday >= 5
+        comparable_days = sum(
+            (date.fromordinal(day).weekday() >= 5) == today_is_weekend for day in days
+        )
+        if comparable_days >= MIN_OBSERVED_DAYS:
+            hours = weekend if today_is_weekend else weekday
+            total = sum(hours)
+            day_type = "周末" if today_is_weekend else "工作日"
+    else:
+        days = None  # Legacy histograms may be displayed but cannot enforce silence.
     result = {
         "samples": samples,
-        "enough": samples >= MIN_SAMPLES and total > 0,
+        "enough": samples >= MIN_SAMPLES
+        and total >= MIN_EFFECTIVE_SAMPLES
+        and (days is None or len(days) >= MIN_OBSERVED_DAYS),
         "hours": hours,
         "total": total,
+        "observed_day_count": len(days) if days is not None else 0,
+        "day_type": day_type,
         "active": [],
         "quiet": [],
         "peak": "",
@@ -292,9 +357,15 @@ def summary(state: dict, half_life_days: float = DEFAULT_HALF_LIFE_DAYS, now: fl
         weekend_mean, weekend_focus = weekend_stat
         shift = (weekend_mean - weekday_mean + HOURS / 2) % HOURS - HOURS / 2
         # 双峰或过于分散时，圆均值会算出没意义的偏移，宁可不提
-        if weekday_focus >= FOCUS_MIN and weekend_focus >= FOCUS_MIN and abs(shift) >= SHIFT_HOURS:
+        if (
+            weekday_focus >= FOCUS_MIN
+            and weekend_focus >= FOCUS_MIN
+            and abs(shift) >= SHIFT_HOURS
+        ):
             direction = "晚" if shift > 0 else "早"
-            result["weekend_shift"] = f"周末比工作日{direction}约 {abs(round(shift * 2) / 2):.1f} 小时"
+            result["weekend_shift"] = (
+                f"周末比工作日{direction}约 {abs(round(shift * 2) / 2):.1f} 小时"
+            )
     return result
 
 
@@ -317,7 +388,10 @@ def is_quiet_hour(
     """
     current = time.time() if now is None else float(now)
     info = summary(state, half_life_days, current)
-    if not info["enough"] or info["total"] <= 0:
+    if not info["enough"] or not info["day_type"]:
+        return False
+    last_inbound = state.get("last_inbound") or 0
+    if 0 <= current - last_inbound < 1800:
         return False
     hours = info["hours"]
     average = info["total"] / HOURS

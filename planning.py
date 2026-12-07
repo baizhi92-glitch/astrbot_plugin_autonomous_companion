@@ -11,7 +11,7 @@ from .action_context import completed_action_match
 from .cancellations import cancelled_match, related
 from .conditions import validate_conditions
 from .lifecycle import appointment_updates
-from .notes import NOTE_KINDS
+from .notes import NOTE_KINDS, free_note_key, preference_identity
 
 PROJECT_SLOT_STATUSES = frozenset({"active", "paused"})
 _NOTE_CLAUSE = re.compile(r"[^，。！？；,.!?;\n]+[！？!?]*")
@@ -33,7 +33,7 @@ _NOTE_ONE_OFF = re.compile(
 )
 _NOTE_PREFERENCE = re.compile(
     r"^(?:我(?:希望|更喜欢|不喜欢)你|以后|今后|从今往后|往后|平时|每次|一直|"
-    r"请(?:叫我|称呼我|不要叫我|别叫我)|(?:别|不要)再叫我|"
+    r"请(?:叫我|称呼我|不要叫我|别叫我)|改(?:叫|称呼)我|(?:别|不要)再叫我|"
     r"(?:跟我说话|和我聊天|说话|聊天|回复我)(?:时|的时候)?(?:别|不要|不用|不必|请)|"
     r"from now on\b|always\b|please call me\b)",
     re.IGNORECASE,
@@ -46,9 +46,9 @@ _NOTE_INTERACTION = re.compile(
 # A reusable condition plus a default action is stronger than a fixed list of tools.
 _NOTE_ROUTINE = re.compile(
     r"^(?:(?:每次|凡是).{2,90}(?:都|先|一律|统一|不用|不要|别|只)|"
-    r".{2,55}(?:的时候|时)\s*[,，]?\s*(?:请|先|都|一律|不用|不要|别|只)|"
+    r".{2,55}(?:的时候|时)\s*[,，]?\s*(?:请|先|都|一律|默认|不用|不要|别|只)|"
     r"(?:以后|今后|往后|平时|通常).{0,40}(?:默认|统一|一律|先|优先|尽量|都|只|别|不要|不用|不必)|"
-    r"(?:默认|一律)(?:用|发|附|保留|按|给|提供|采用)|"
+    r"(?:默认|一律)(?:改用|用|发|附|保留|按|给|提供|采用)|"
     r"(?:同一件事|发歌|发图|分享作品|查日志|建任务|改工作流|出图)"
     r"(?:别|不要|不用|不必|要|先|只|一次|必须)|"
     r"(?:以后|今后|往后|平时|每次)?(?:交付|提交|发布|发给我).{0,40}(?:之前|前)(?:要|先|请|必须|记得)|"
@@ -362,6 +362,7 @@ CHAT_PLANNING_PROMPT = (
 - fact 是以后有用的背景、惯例或限制。『我通勤时不方便听语音』『我通常用平板做笔记』可记为 fact。『我朋友养了只叫团子的猫』必须保留“朋友”，不能改为用户本人养猫，也不能推成用户喜欢猫。
 - 不记：『今晚给我找几首歌』『我可能喜欢爵士』『我朋友说他喜欢爵士』『那个插件不再用了，也不打算继续修』。最后一句是特定事项的决定，不是长期偏好或个人事实；只有明确关联现有事项时才走项目／取消逻辑。问题、假设、引用、玩笑、角色扮演、精确地址、证件号码或凭据不入库；日期约定走约定字段。
 key 用原话中已有的稳定短标签，同类同主题才复用；evidence 必须完整逐字复制本轮原话中的一段独立陈述，保留主语、否定、条件和时间限定，不能只截关键词，也不能把有条件的要求抽成通用规则。value 使用原话，不补人物、对象、细节或推断。
+已有偏好意思与适用范围完全相同，通常省略；同一主题下条件、对象、范围、否定不同，不视为重复，也不互相覆盖。明确说“以后改叫我……”或“默认改用……”时仍提交完整新原话，程序只会替换能确定对应的同范围记录。
 不要自动删除记录；不要替用户改写手动添加、固定或不同类别的条目。拿不准、只说了一次要做什么、没有值得记的内容时，省略 note_updates。
 """
     + PLANNING_PROMPT
@@ -589,7 +590,7 @@ def apply_plan(
             if len(parts) > 1 and (
                 any(_NOTE_TRANSIENT.search(part) for part in parts)
                 or re.search(
-                    r"但|不过|只是|除非|仅限|只限|前提|不代表|不算|不是真的|的情况下|的?时候\s*[,，]|"
+                    r"但|不过|只是|除非|仅限|只限|仅在|只在|前提|不代表|不算|不是真的|的情况下|的?时候\s*[,，]|"
                     r"时\s*[,，]|(?:的话|不是)\s*[,，]|\b(?:but|except|unless|only when|when)\b",
                     sentence,
                     re.IGNORECASE,
@@ -623,10 +624,10 @@ def apply_plan(
                 or (
                     old
                     and (
-                        key not in evidence
-                        or old.get("kind") != kind
+                        old.get("kind") != kind
                         or old.get("pinned")
                         or old.get("source") in {"manual", "explicit_user"}
+                        or (kind != "preference" and key not in evidence)
                     )
                 )
                 or not 3 <= len(evidence) <= 240
@@ -660,7 +661,36 @@ def apply_plan(
                 continue
             # Persist the literal statement rather than a model-expanded claim.
             value = evidence
-            if not old:
+            if kind == "preference":
+                topic, choice, replaces = preference_identity(evidence)
+                same_topic = []
+                duplicate = False
+                for saved_key, saved_note in retained_notes.items():
+                    if (
+                        not isinstance(saved_note, dict)
+                        or saved_note.get("kind") != kind
+                    ):
+                        continue
+                    saved_topic, saved_choice, _ = preference_identity(
+                        str(saved_note.get("value") or "")
+                    )
+                    if topic == saved_topic:
+                        same_topic.append((saved_key, saved_note))
+                        duplicate |= choice == saved_choice
+                if duplicate:
+                    continue
+                if replaces and same_topic:
+                    if len(same_topic) != 1:
+                        continue
+                    key, target = same_topic[0]
+                    if target.get("pinned") or target.get("source") != "chat":
+                        continue
+                else:
+                    # A shared label alone does not authorize overwriting a preference.
+                    key = free_note_key(
+                        retained_notes, key if key in evidence else evidence[:80]
+                    )
+            elif not old:
                 # A model-generated title must not introduce a new person or fact.
                 key = key if key in evidence else evidence[:80]
                 if key in retained_notes:
