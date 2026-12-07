@@ -2607,15 +2607,24 @@ def test_clear_long_term_notes_accept_original_sentence_punctuation(text, kind):
         ("以后先改这个项目的图。", "以后先改这个项目的图。", "preference"),
         ("以后发这首歌时先给歌词。", "以后发这首歌时先给歌词。", "preference"),
         ("这周，默认用 Markdown。", "默认用 Markdown。", "preference"),
-        ("我不太喜欢恐怖片，不过那是在说电影里的角色。", "我不太喜欢恐怖片", "interest"),
+        (
+            "我不太喜欢恐怖片，不过那是在说电影里的角色。",
+            "我不太喜欢恐怖片",
+            "interest",
+        ),
         ("我挺喜欢科幻片，是吗？", "我挺喜欢科幻片", "interest"),
         ("我挺喜欢科幻片！？", "我挺喜欢科幻片！", "interest"),
         ("我平时可能爱听游戏原声。", "我平时可能爱听游戏原声。", "interest"),
         ("我通勤时不方便听语音。", "我通勤时不方便听语音。", "interest"),
-        ("以后统一把 API key 写在页首。", "以后统一把 API key 写在页首。", "preference"),
+        (
+            "以后统一把 API key 写在页首。",
+            "以后统一把 API key 写在页首。",
+            "preference",
+        ),
         ("My friend said, I enjoy jazz.", "I enjoy jazz.", "interest"),
         ("交付表格时，默认用纯文本。", "默认用纯文本。", "preference"),
         ("拿不准的话，默认用纯文本。", "默认用纯文本。", "preference"),
+        ("以后改叫我小满，只在私聊。", "以后改叫我小满", "preference"),
     ],
 )
 def test_broader_notes_still_require_literal_non_sensitive_statements(
@@ -2684,6 +2693,135 @@ def test_automatic_notes_keep_literal_meaning_and_do_not_override_manual_rows():
         == state["notes"]["团子"]["evidence"]
         == "我朋友养了只叫团子的猫"
     )
+
+
+@pytest.mark.parametrize(
+    ("saved", "repeated"),
+    [
+        ("以后叫我白。", "请称呼我白！"),
+        ("聊天别用敬语。", "跟我聊天的时候不用敬语。"),
+        ("默认用 Markdown。", "以后默认用markdown！"),
+        ("每次整理资料都保留来源。", "凡是整理资料，一律保留来源！"),
+        ("一句没在规则里的偏好。", "一句没在规则里的偏好！"),
+    ],
+)
+def test_equivalent_preferences_do_not_add_rows_or_rewrite_evidence(saved, repeated):
+    original = {
+        "value": saved,
+        "evidence": saved,
+        "kind": "preference",
+        "source": "chat",
+    }
+    state = {"notes": {"旧标签": original.copy()}}
+    module.apply_plan(
+        state,
+        {
+            "note_updates": [
+                {
+                    "key": "新标签",
+                    "value": "模型改写",
+                    "kind": "preference",
+                    "evidence": repeated,
+                }
+            ]
+        },
+        user_text=repeated,
+    )
+    assert state["notes"] == {"旧标签": original}
+
+
+@pytest.mark.parametrize(
+    ("saved", "new"),
+    [
+        ("交付表格时先给预览。", "交付表格时先给数据来源。"),
+        ("交付表格时默认用 CSV。", "交付文档时默认改用 PDF。"),
+        ("以后叫我白。", "以后叫我小满。"),
+        ("以后叫我白。", "以后改叫我小满就好。"),
+        ("和我聊天时不用敬语。", "和我聊天时请用敬语。"),
+    ],
+)
+def test_preference_key_collision_keeps_different_rules(saved, new):
+    state = {
+        "notes": {"同名": {"value": saved, "kind": "preference", "source": "chat"}}
+    }
+    module.apply_plan(
+        state,
+        {
+            "note_updates": [
+                {
+                    "key": "同名",
+                    "value": "模型改写",
+                    "kind": "preference",
+                    "evidence": new,
+                }
+            ]
+        },
+        user_text=new,
+    )
+    assert state["notes"]["同名"]["value"] == saved
+    assert {row["value"] for row in state["notes"].values()} == {saved, new}
+
+
+@pytest.mark.parametrize(
+    "guard", [None, "manual", "explicit_user", "pinned", "ambiguous"]
+)
+def test_explicit_preference_change_requires_one_unprotected_same_scope_target(guard):
+    saved = "以后叫我白。"
+    new = "以后改叫我小满。"
+    original = {"value": saved, "kind": "preference", "source": "chat", "created_at": 1}
+    if guard in {"manual", "explicit_user"}:
+        original["source"] = guard
+    if guard == "pinned":
+        original["pinned"] = True
+    state = {"notes": {"称呼": original.copy()}}
+    if guard == "ambiguous":
+        state["notes"]["另一条称呼"] = {**original, "value": "以后叫我阿白。"}
+    module.apply_plan(
+        state,
+        {
+            "note_updates": [
+                {
+                    "key": "新标签",
+                    "value": "模型改写",
+                    "kind": "preference",
+                    "evidence": new,
+                }
+            ]
+        },
+        user_text=new,
+    )
+    if guard:
+        assert new not in {row["value"] for row in state["notes"].values()}
+        assert state["notes"]["称呼"] == original
+    else:
+        assert list(state["notes"]) == ["称呼"]
+        row = state["notes"]["称呼"]
+        assert row["value"] == row["evidence"] == new
+        assert row["previous"] == saved
+        assert row["created_at"] == 1
+
+
+def test_preference_context_dedupes_old_rows_without_showing_superseded_rules():
+    plugin, state, _ = make_plugin()
+    state["notes"] = {
+        "固定称呼": {"kind": "preference", "value": "请称呼我小满！", "pinned": True},
+        "重复称呼": {
+            "kind": "preference",
+            "value": "以后改叫我小满。",
+            "updated_at": 2,
+        },
+        "交付文档时默认用 Markdown。": {
+            "kind": "preference",
+            "source": "chat",
+            "value": "交付文档时默认改用 PDF。",
+            "previous": "交付文档时默认用 Markdown。",
+        },
+        "表格格式": {"kind": "preference", "value": "交付表格时默认用 CSV。"},
+    }
+    context = plugin.user_notes_context(state)
+    assert "固定称呼" in context and "重复称呼" not in context
+    assert "PDF" in context and "CSV" in context and "Markdown" not in context
+    assert len(state["notes"]) == 4
 
 
 def test_note_drop_needs_user_evidence_and_value_is_required():
@@ -3033,13 +3171,13 @@ def test_activity_records_by_hour_and_keeps_weekends_separate():
         module.record_activity(state, _at(5, 23), 3650)
     activity = state["activity"]
     assert activity["samples"] == 9
-    assert activity["weekday"][21] == pytest.approx(6, rel=0.01)
-    assert activity["weekend"][23] == pytest.approx(3, rel=0.01)
-    # 工作日的二十三点不会被周末的发言污染
+    assert activity["weekday"][21] == pytest.approx(1, rel=0.01)
+    assert activity["weekend"][23] == pytest.approx(1, rel=0.01)
     assert activity["weekday"][23] == pytest.approx(0, abs=0.001)
-    info = module.activity_summary(state, 3650)
-    assert info["enough"] is True
-    assert "21:00–22:00" in info["active"]
+    info = module.activity_summary(state, 30, _at(5, 23))
+    assert info["observed_day_count"] == 2
+    assert info["enough"] is False
+    assert info["active"] == []
 
 
 def test_activity_says_nothing_before_enough_samples():
@@ -3161,6 +3299,70 @@ def test_activity_context_quotes_the_user_words_and_keeps_the_rules():
     assert "用户自己说的作息：我通常凌晨一点才睡，七点起" in block
     assert "看不出规律" in block
     assert "不要用作息推断她的心情" in block
+
+
+@pytest.mark.asyncio
+async def test_night_shift_is_saved_before_followup_chat_and_used_in_active_context(
+    monkeypatch,
+):
+    plugin, state, event = make_plugin()
+    original = "最近我在上夜班"
+    waiting = asyncio.create_task(asyncio.sleep(3600))
+    plugin.chat_tasks[event.unified_msg_origin] = waiting
+    event.get_message_str = lambda: original
+    await plugin.observe(event)
+    plugin.save.assert_awaited()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    event.get_message_str = lambda: "早上好"
+    await plugin.observe(event)
+    row = state["recent_night_shift"]
+    assert row["evidence"] == original
+    assert row["expires_at"] - row["recorded_at"] == 7 * 86400
+    assert not state.get("notes")
+    block = plugin.activity_context(state)
+    assert "近期安排【夜班】" in block and original in block
+    assert "不能推断用户此刻在上班" in block
+    monkeypatch.setattr(module.time, "time", lambda: row["expires_at"])
+    assert original not in plugin.activity_context(state)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "如果我最近上夜班。",
+        "朋友说。我最近上夜班。",
+        "我最近上夜班吗？",
+        "我朋友最近上夜班。",
+        "我昨天上夜班。",
+        "我最近不再上夜班？",
+    ],
+)
+def test_recent_shift_ignores_unconfirmed_or_other_people(text):
+    state = {}
+    module.observe_recent_schedule(state, text, time.time())
+    assert "recent_night_shift" not in state
+
+
+def test_recent_shift_respects_scope_and_end_of_arrangement():
+    now = datetime(2026, 12, 9, 9).timestamp()  # Wednesday in server local time.
+    state = {}
+    module.observe_recent_schedule(state, "这周我都上夜班。", now)
+    weekly = state["recent_night_shift"]
+    assert datetime.fromtimestamp(weekly["expires_at"]) == datetime(2026, 12, 14, 12)
+    module.observe_recent_schedule(state, "今晚我上夜班。", now + 1)
+    module.observe_recent_schedule(state, "我上完夜班了。", now + 2)
+    assert state["recent_night_shift"] == weekly
+    module.observe_recent_schedule(state, "我换回白班了。", now + 3)
+    assert "recent_night_shift" not in state
+    module.observe_recent_schedule(state, "明晚我上夜班。", now)
+    row = state["recent_night_shift"]
+    assert datetime.fromtimestamp(row["starts_at"]) == datetime(2026, 12, 10)
+    assert datetime.fromtimestamp(row["expires_at"]) == datetime(2026, 12, 11, 12)
+    module.observe_recent_schedule(state, "我上完夜班了。", now + 1)
+    assert state["recent_night_shift"] == row
+    module.observe_recent_schedule(state, "我上完夜班了。", row["starts_at"] + 1)
+    assert "recent_night_shift" not in state
 
 
 @pytest.mark.asyncio
@@ -6297,9 +6499,60 @@ def test_is_quiet_hour_detects_the_sleep_band():
     entry["weekday"][5] = 0.0
     entry["updated_at"] = now
     state["activity"] = entry
+    assert activity.is_quiet_hour(state, 3650, now) is False  # Legacy histogram.
+    day = datetime.fromtimestamp(now).date().toordinal()
+    entry["observed_days"] = [day - 1, day - 2, day - 3]
     assert activity.is_quiet_hour(state, 3650, now) is True
+    state["last_inbound"] = now - 60
+    assert activity.is_quiet_hour(state, 3650, now) is False
+    state.pop("last_inbound")
     daytime = time.mktime((2026, 11, 12, 14, 0, 0, 0, 0, -1))
     assert activity.is_quiet_hour(state, 3650, daytime) is False
+
+
+def test_activity_separates_weekend_nights_and_preserves_manual_note():
+    from data.plugins.astrbot_plugin_autonomous_companion import activity
+
+    base = datetime(2026, 11, 2)
+    state = {"activity": {**activity.blank(), "note": "周末作息不同"}}
+    for offset, hour in [(0, 21), (1, 21), (2, 21), (5, 1), (6, 1), (12, 1)]:
+        stamp = (base + timedelta(days=offset, hours=hour)).timestamp()
+        activity.record(state, stamp, 30)
+    weekday = (base + timedelta(days=14, hours=1)).timestamp()
+    weekend = (base + timedelta(days=19, hours=1)).timestamp()
+    assert activity.summary(state, 30, weekday)["day_type"] == "工作日"
+    assert activity.summary(state, 30, weekend)["day_type"] == "周末"
+    assert activity.is_quiet_hour(state, 30, weekday)
+    assert not activity.is_quiet_hour(state, 30, weekend)
+    assert not activity.is_quiet_hour(state, 30, weekday + 200 * 86400)
+    assert state["activity"]["note"] == "周末作息不同"
+
+
+def test_night_deferral_stops_at_end_of_night_window(monkeypatch):
+    plugin, state, _ = make_plugin()
+    moment = datetime(2026, 11, 12, 6, 30)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls):
+            return moment
+
+    monkeypatch.setattr(module, "datetime", Clock)
+    monkeypatch.setattr(module, "is_quiet_hour", lambda *_: True)
+    assert (
+        plugin.next_active_timestamp(state)
+        == moment.replace(hour=8, minute=0).timestamp()
+    )
+
+
+@pytest.mark.asyncio
+async def test_synthetic_wakeup_does_not_count_as_user_activity():
+    plugin, state, event = make_plugin()
+    event.event_kind = "agent_wakeup"
+    before = state.get("last_inbound")
+    await plugin.observe(event)
+    assert state.get("last_inbound") == before
+    assert not state.get("activity", {}).get("samples")
 
 
 def test_night_window_bounds_the_quiet_rule():

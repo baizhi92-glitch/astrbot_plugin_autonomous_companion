@@ -42,7 +42,7 @@ from .action_context import (
     record_completed_action,
 )
 from .action_digest import action_digest
-from .activity import QUIET_RATIO, is_quiet_hour
+from .activity import is_quiet_hour
 from .activity import record as record_activity
 from .activity import summary as activity_summary
 from .artifacts import SendArtifactTool, register_artifacts
@@ -138,7 +138,12 @@ from .long_tasks import run_task as run_long_task
 from .mcp_recovery import recover_template_tools
 from .message_segments import split_proactive_text
 from .morning import build_digest, digest_text, fallback_text, report_due
-from .notes import NOTE_KIND_LABELS, migrate_user_notes, note_kind
+from .notes import (
+    NOTE_KIND_LABELS,
+    migrate_user_notes,
+    note_kind,
+    preference_identity,
+)
 from .outbox import DispatchOutcome, output_chain, recent_share_works
 from .page_api import CompanionPageAPI
 from .planning import (
@@ -150,6 +155,7 @@ from .planning import (
     filter_project_updates,
     resolve_project,
 )
+from .recent_schedule import observe_recent_schedule
 from .service_check import refresh_services
 from .skill_context import load_skill_context
 from .task_control import cancel_tasks, pending_tasks
@@ -884,7 +890,7 @@ class BudgetTool(FunctionTool):
                     )
 
 
-@register("AutonomousCompanion", "local", "我只在乎你：自主心跳与无回复续行", "1.13.19")
+@register("AutonomousCompanion", "local", "我只在乎你：自主心跳与无回复续行", "1.13.20")
 class AutonomousCompanion(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -1618,10 +1624,24 @@ class AutonomousCompanion(Star):
         budget = 4000
         used = omitted = 0
         preference, known, pending = [], [], []
+        seen_preferences = set()
         for key, item, value in rows:
             kind = note_kind(item)
-            line = f"- {key}（{NOTE_KIND_LABELS[kind]}）：{value[:200]}"
-            if item.get("previous"):
+            if kind == "preference":
+                topic, choice, _ = preference_identity(value)
+                if (topic, choice) in seen_preferences:
+                    continue
+                seen_preferences.add((topic, choice))
+            display_value = value if kind == "preference" else value[:200]
+            line = f"- {key}（{NOTE_KIND_LABELS[kind]}）：{display_value}"
+            if (
+                kind == "preference"
+                and item.get("source") == "chat"
+                and item.get("previous")
+            ):
+                # An old automatic key can itself be the superseded statement.
+                line = f"- {value}"
+            if kind != "preference" and item.get("previous"):
                 line += f"（之前的说法：{str(item['previous'])[:60]}）"
             updated = item.get("updated_at") or 0
             if (
@@ -1688,15 +1708,31 @@ class AutonomousCompanion(Star):
         lines = []
         if note:
             lines.append(f"用户自己说的作息：{note[:160]}")
+        recent_shift = state.get("recent_night_shift")
+        if isinstance(recent_shift, dict) and time.time() < recent_shift["expires_at"]:
+            starts = time.strftime(
+                "%m-%d %H:%M", time.localtime(recent_shift["starts_at"])
+            )
+            expires = time.strftime(
+                "%m-%d %H:%M", time.localtime(recent_shift["expires_at"])
+            )
+            lines.append(
+                f"近期安排【夜班】（{starts} 起，{expires} 后不再参考）："
+                f"用户原话「{recent_shift['evidence']}」。"
+                "只用于接话与体谅作息；不知道具体上下班时间，也不能推断用户此刻在上班、已下班或在睡觉。"
+            )
         if not info["enough"]:
             lines.append(
-                f"用户活跃时间：只有 {info['samples']} 次发言，还看不出规律，"
+                "用户活跃时间：近期有效样本不足，还看不出规律，"
                 "不要凭猜测判断她此刻在不在。"
             )
         else:
-            lines.append(f"用户常在线：{'、'.join(info['active']) or '没有明显高峰'}")
+            day_type = info["day_type"] or "综合参考（不能据此判定夜间免打扰）"
+            lines.append(
+                f"{day_type}活跃高峰：{'、'.join(info['active']) or '没有明显高峰'}"
+            )
             if info["quiet"]:
-                lines.append(f"基本不在：{'、'.join(info['quiet'])}")
+                lines.append(f"较少发言：{'、'.join(info['quiet'])}")
             if info["weekend_shift"]:
                 lines.append(info["weekend_shift"])
             lines.append(
@@ -1710,10 +1746,10 @@ class AutonomousCompanion(Star):
             "关于用户的活跃时间：\n"
             + "\n".join(lines)
             + "\n"
-            + "活跃时间只用来挑开口时机：用户常在线时主动更容易被看到；"
-            "基本不在的时段就是他在睡觉，这时候不要主动开口——你自己约过的时间也不算例外，"
-            "只有用户明确要求那个点做什么才可以。系统在这些时段会直接让你安静，别拿约定当理由。"
-            "统计只是习惯，不是当下的状态：她此刻在不在，以最近一条消息为准，"
+            + "活跃时间只用来挑开口时机：活跃高峰的消息更可能被看到。发言少不等于睡着或离线。"
+            "只有系统确认处于夜间暂缓时才不要主动开口——你自己约过的时间也不算例外，"
+            "用户明确约定的事项按系统判定处理。白天的低活跃时段不是免打扰。"
+            "统计只是习惯，不是当下的状态：近期用户确实发过消息时，优先参考这个信号，"
             "不要用作息推断她的心情、行踪或为什么没回。\n"
         )
 
@@ -1758,19 +1794,16 @@ class AutonomousCompanion(Star):
         Returns:
             Epoch seconds of that hour's start, or one hour from now.
         """
-        info = activity_summary(
-            state, self.number("activity_half_life_days", 30, 7, 365)
-        )
-        hours = info.get("hours") or []
-        if not info.get("enough") or len(hours) != 24 or info.get("total", 0) <= 0:
-            return time.time() + 3600
-        average = info["total"] / 24
-        moment = datetime.now().astimezone()
+        half_life = self.number("activity_half_life_days", 30, 7, 365)
+        moment = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
         for step in range(1, 25):
             candidate = moment + timedelta(hours=step)
-            if hours[candidate.hour] > average * QUIET_RATIO:
-                return candidate.replace(minute=0, second=0, microsecond=0).timestamp()
-        return (moment + timedelta(hours=1)).timestamp()
+            stamp = candidate.timestamp()
+            if not self.inside_night_window(candidate.hour) or not is_quiet_hour(
+                state, half_life, stamp
+            ):
+                return stamp
+        return time.time() + 3600
 
     def user_appointment_due(self, state, within: float = 1800) -> bool:
         """Report whether the user himself asked for something around now.
@@ -4896,7 +4929,11 @@ class AutonomousCompanion(Star):
         if post_type == "message_sent":
             return
         umo = event.unified_msg_origin
-        if event.get_extra("autonomous_companion") or umo not in self.target_origins():
+        if (
+            event.get_extra("autonomous_companion")
+            or getattr(event, "event_kind", "") == "agent_wakeup"
+            or umo not in self.target_origins()
+        ):
             return
         self.states.setdefault(umo, self.new_state())
         revision = self.revisions[umo] = self.revisions.get(umo, 0) + 1
@@ -4941,6 +4978,10 @@ class AutonomousCompanion(Star):
             and state.get("pause_until", 0) > time.time()
         ):
             state["next_due"] = state["pause_until"]
+        # Save explicit short-term arrangements before any debounced chat planning.
+        observe_recent_schedule(
+            state, event.get_message_str()[-6000:], state["last_inbound"]
+        )
         # Keep only a short in-memory sample for the outgoing claim guard.
         if not hasattr(self, "inbound_evidence"):
             self.inbound_evidence = {}
