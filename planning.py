@@ -14,9 +14,22 @@ from .lifecycle import appointment_updates
 from .notes import NOTE_KINDS
 
 PROJECT_SLOT_STATUSES = frozenset({"active", "paused"})
-_NOTE_CLAUSE = re.compile(r"[^，。！？；,.!?;\n]+[！？!?]?")
+_NOTE_CLAUSE = re.compile(r"[^，。！？；,.!?;\n]+[！？!?]*")
 _NOTE_TRANSIENT = re.compile(
-    r"今天|今晚|今早|明天|昨天|刚才|目前|暂时|这次|这一回|这周|最近|此刻|现在|开玩笑|演戏|角色扮演|假设|比方说|举个例子|不是说我|这句|这句话|台词|转述"
+    r"今天|今晚|今早|明天|昨天|刚才|目前|暂时|这次|这一回|这周|最近|此刻|现在|"
+    r"临时|先试试|这(?:会儿|一版|张图|份文档|条消息)|本(?:轮|次|周)|这几天|"
+    r"\b(?:today|tonight|tomorrow|yesterday|right now|this time|for now|this week)\b",
+    re.IGNORECASE,
+)
+_NOTE_UNCERTAIN = re.compile(
+    r"大概|也许|说不定|不确定|不一定|可能|好像|未必|是不是|\b(?:maybe|perhaps|might)\b",
+    re.IGNORECASE,
+)
+_NOTE_ONE_OFF = re.compile(
+    r"(?:这个|那个|当前|本次|本轮|这份|那份)[^，。！？；]{0,10}(?:任务|待办|提醒|文件|成品|插件|稿|报告|项目|图)|"
+    r"(?:这|那)(?:首|张|篇|条|段|封|部)(?:歌|图|文|消息|话|邮件|片|视频|作品)|"
+    r"\b(?:this|that|current)\s+(?:task|file|project|report|image|draft)\b",
+    re.IGNORECASE,
 )
 _NOTE_PREFERENCE = re.compile(
     r"^(?:我(?:希望|更喜欢|不喜欢)你|以后|今后|从今往后|往后|平时|每次|一直|"
@@ -25,18 +38,32 @@ _NOTE_PREFERENCE = re.compile(
     r"from now on\b|always\b|please call me\b)",
     re.IGNORECASE,
 )
-# Allow durable instructions about recurring collaboration, not one-off assignments.
+_NOTE_INTERACTION = re.compile(
+    r"叫我|称呼我|发消息|发语音|回复|跟我|和我|聊天|语气|敬语|称呼|开口|说话|感叹号|打扰|提起|话题|联系我|"
+    r"\b(?:call me|message me|reply|address me|contact me)\b",
+    re.IGNORECASE,
+)
+# A reusable condition plus a default action is stronger than a fixed list of tools.
 _NOTE_ROUTINE = re.compile(
-    r"^(?!.*(?:这个|那个|当前|本次|本轮)(?:任务|待办|提醒|文件|成品))"
-    r"(?=.*(?:工作流|调参|模板|验收|日志|任务|提醒|定时|待办|成品|发歌|发图|发文件|分享|记录))"
-    r"(?:以后|今后|往后|平时|每次|总是|(?:不要|别|不用|不必)(?=.*(?:工作流|重复|反复))|"
-    r"(?:同一件事|(?:发歌|发图|分享作品|交付成品|查日志|建任务|改工作流|出图)时?)"
-    r"(?:别|不要|不用|不必|要|先|只|一次|必须)).+"
+    r"^(?:(?:每次|凡是).{2,90}(?:都|先|一律|统一|不用|不要|别|只)|"
+    r".{2,55}(?:的时候|时)\s*[,，]?\s*(?:请|先|都|一律|不用|不要|别|只)|"
+    r"(?:以后|今后|往后|平时|通常).{0,40}(?:默认|统一|一律|先|优先|尽量|都|只|别|不要|不用|不必)|"
+    r"(?:默认|一律)(?:用|发|附|保留|按|给|提供|采用)|"
+    r"(?:同一件事|发歌|发图|分享作品|查日志|建任务|改工作流|出图)"
+    r"(?:别|不要|不用|不必|要|先|只|一次|必须)|"
+    r"(?:以后|今后|往后|平时|每次)?(?:交付|提交|发布|发给我).{0,40}(?:之前|前)(?:要|先|请|必须|记得)|"
+    r"(?:不要|别|不用|不必)(?:乱动|重复|反复)|"
+    r"when (?:you|we) .{2,90} (?:always|never|please|start with)\b|"
+    r"(?:going forward|from now on) (?:please\s+)?(?:default to|always|never)\b).+",
+    re.IGNORECASE,
 )
 _NOTE_TASTE = re.compile(
-    r"^(?:我(?:更|最|一直|特别|很|比较)?(?:[不挺]?(?:喜欢|爱好)|偏爱|讨厌)"
-    r"(?![你他她它]|这次|这个|那个)\S.{0,178}|"
-    r"I (?:really |generally )?(?:like|love|prefer|dislike|enjoy|hate|don't like) "
+    r"^(?:我(?:平时|一向|一直|通常|更|最|特别|很|比较|挺)?"
+    r"(?:不太喜欢|不怎么喜欢|不喜欢|不爱|喜欢|爱好|偏爱|讨厌|受不了|习惯于|更愿意|倾向于)"
+    r"(?![你他她它]|这次|这个|那个)\s*\S.{0,178}|"
+    r"我(?:是|算是)\S{1,60}(?:爱好者|发烧友|粉丝)|"
+    r"我(?:平时|一向|一直|通常|周末)(?:会|都)?(?:爱看|爱听|爱玩|爱喝|爱吃|爱读|喜欢|常听|常看|常玩|常读)\S.{0,100}|"
+    r"I (?:really |generally |usually )?(?:like|love|prefer|dislike|enjoy|hate|don't like|don't enjoy) "
     r"(?!you\b|this\b|that\b)\S.{0,178})$",
     re.IGNORECASE,
 )
@@ -47,7 +74,10 @@ _NOTE_LIFE_FACT = re.compile(
     r"我(?:的学历是|毕业于|是.{1,28}毕业的|老家(?:是|在)|平时用|一直用|平常用|用的是)\s*\S.{0,60}|"
     r"我(?:上班|在[^\s，。]{1,20}上班|工作)时?(?:不能|不允许|不方便)\S.{0,45}|"
     r"我(?:玩|打|看)[^\s，。]{1,32}(?:容易|会)(?:犯)?(?:3[Dd]眩晕|晕3[Dd]|眩晕|头晕|眼晕)|"
-    r"I (?:live|work|study) in [\w][\w .'-]{1,60})$",
+    r"我(?:平时|一向|通常|一直|常年|基本都)(?:会|都)?(?:用|靠|通过|做|上|跑)\s*\S.{0,80}|"
+    r"我(?:上班|工作|上课|通勤|开会)[^，。]{0,20}(?:不方便|不能|没法|只能)\S.{0,80}|"
+    r"I (?:live|work|study) in [\w][\w .'-]{1,60}|"
+    r"I (?:usually|always) use \S.{0,80})$",
     re.IGNORECASE,
 )
 _NOTE_FACT = re.compile(
@@ -58,7 +88,9 @@ _NOTE_FACT = re.compile(
     re.IGNORECASE,
 )
 _NOTE_STORY = re.compile(
-    r"开玩笑|演戏|角色扮演|人设|假设|比方说|举个例子|台词|转述|虚构|小说里|故事里|如果|要是|说过|听说"
+    r"开玩笑|演戏|角色扮演|人设|假设|比方说|举个例子|台词|转述|虚构|小说里|故事里|如果|要是|说过|听说|"
+    r"不是说我|(?:这句|这句话)(?:是|不算)|\b(?:if|suppose|pretend|roleplay|just kidding|said|told me|for example)\b",
+    re.IGNORECASE,
 )
 _PROJECT_OPERATIONS = {
     "pause": "paused",
@@ -324,10 +356,12 @@ CHAT_PLANNING_PROMPT = (
 还可包含 note_updates: [{"key":"这条的主题","value":"具体内容",
 "kind":"preference 或 fact 或 interest","evidence":"用户原话中的连续片段",
 "confirmed":true 或 false,"drop":可选，true 表示删掉这个主题}]，每轮最多 3 条改动。
-自动记事只用 preference（明确的长期互动偏好、反复适用的协作习惯或稳定喜好）与 fact（用户明确陈述、以后有用的背景或限制，如工作城市、学历、常用工具、上班不能戴耳机）。以后可能影响怎么陪他、怎么交付，才值得记。比如「发歌一次就够」「同一件事不要重复提醒」「不要改工作流」可长期记；某次下班、某顿饭、只给当前任务的指令不记。不要把一次语气、沉默或玩笑推断成性格、关系或意图。用户是陪伴对象，不是助手。不记录精确地址、证件号码或凭据。
-例如：『以后叫我白』『平时聊天别用敬语』是长期互动偏好；『我朋友养了只叫团子的猫』是关于用户身边关系的事实，必须保留“朋友”，不能改为用户本人养猫，也不能推成用户喜欢猫。
-『那个插件不再用了，也不打算继续修』是特定事项的决定，不是长期偏好或个人事实；只有明确关联现有事项时才走项目／取消逻辑。临时请求、偶遇、角色扮演、引用和问题不入库，日期约定走约定字段。
-key 用稳定短标签，同类同主题才复用；evidence 必须完整逐字复制本轮原话中的一段独立陈述，保留主语、否定和时间限定，不能只截关键词。value 使用原话，不补人物、对象、细节或推断。
+只从 JSON 的 user 字段提取用户对自己或对双方协作的明确表达；assistant、已有 notes 和历史只是背景，不能当新证据。明确且可反复使用的一次陈述就够，不必等重复说，也不要求出现“以后”或“我喜欢”。
+- preference 是长期互动边界、沟通或交付默认做法。『以后叫我白』『发歌一次就够』『交付表格时先给预览』『每次整理资料都保留来源』可记为 preference。
+- interest 是用户自己明确说的口味、兴趣或偏爱的活动，只供选话题，不是必须遵守的互动规则。『我不太喜欢恐怖片』『我平时爱听游戏原声』可记为 interest。
+- fact 是以后有用的背景、惯例或限制。『我通勤时不方便听语音』『我通常用平板做笔记』可记为 fact。『我朋友养了只叫团子的猫』必须保留“朋友”，不能改为用户本人养猫，也不能推成用户喜欢猫。
+- 不记：『今晚给我找几首歌』『我可能喜欢爵士』『我朋友说他喜欢爵士』『那个插件不再用了，也不打算继续修』。最后一句是特定事项的决定，不是长期偏好或个人事实；只有明确关联现有事项时才走项目／取消逻辑。问题、假设、引用、玩笑、角色扮演、精确地址、证件号码或凭据不入库；日期约定走约定字段。
+key 用原话中已有的稳定短标签，同类同主题才复用；evidence 必须完整逐字复制本轮原话中的一段独立陈述，保留主语、否定、条件和时间限定，不能只截关键词，也不能把有条件的要求抽成通用规则。value 使用原话，不补人物、对象、细节或推断。
 不要自动删除记录；不要替用户改写手动添加、固定或不同类别的条目。拿不准、只说了一次要做什么、没有值得记的内容时，省略 note_updates。
 """
     + PLANNING_PROMPT
@@ -536,19 +570,33 @@ def apply_plan(
         if isinstance(note, dict)
     }
     touched = False
-    clauses = (
-        []
-        if _NOTE_STORY.search(user_text)
+    # Keep report/quote guards at turn scope: their content can span sentences.
+    clauses = set()
+    if not (
+        _NOTE_STORY.search(user_text)
         or re.search(
             r"(?:朋友|同事|对象|家人|别人|网友).{0,12}(?:说|问|写)|(?:他|她|他们|有人)说",
             user_text,
         )
         or any(mark in user_text for mark in '“”「」『』"`')
-        else {
-            clause.strip().rstrip("。.!！").rstrip()
-            for clause in _NOTE_CLAUSE.findall(user_text)
-        }
-    )
+    ):
+        for sentence in re.findall(r"[^。！？；.!?;\n]+[。！？；.!?;]*", user_text):
+            if any(mark in sentence for mark in "?？"):
+                continue
+            # Also allow the complete sentence so a condition before a comma stays attached.
+            clauses.add(sentence.strip().rstrip("。.!！；;").rstrip())
+            parts = [part.strip() for part in _NOTE_CLAUSE.findall(sentence)]
+            if len(parts) > 1 and (
+                any(_NOTE_TRANSIENT.search(part) for part in parts)
+                or re.search(
+                    r"但|不过|只是|除非|仅限|只限|前提|不代表|不算|不是真的|的情况下|的?时候\s*[,，]|"
+                    r"时\s*[,，]|(?:的话|不是)\s*[,，]|\b(?:but|except|unless|only when|when)\b",
+                    sentence,
+                    re.IGNORECASE,
+                )
+            ):
+                continue
+            clauses.update(part.rstrip("。.!！").rstrip() for part in parts)
     for item in merged[:6]:
         if (
             not isinstance(item, dict)
@@ -568,9 +616,9 @@ def apply_plan(
         old = retained_notes.get(key, {})
         kind = item.get("kind") if item.get("kind") in NOTE_KINDS else "fact"
         if not explicit_edit:
-            statement = evidence.rstrip("。.!！").rstrip()
+            statement = evidence.rstrip("。.!！；;").rstrip()
             if (
-                item.get("kind") not in ("preference", "fact")
+                item.get("kind") not in NOTE_KINDS
                 or item.get("drop") is True
                 or (
                     old
@@ -585,8 +633,10 @@ def apply_plan(
                 or statement not in clauses
                 or statement.endswith(("?", "？", "吗", "么"))
                 or _NOTE_TRANSIENT.search(statement)
+                or _NOTE_UNCERTAIN.search(statement)
+                or _NOTE_ONE_OFF.search(statement)
                 or re.search(
-                    r"测试一下|帮我|能不能|能否|可以吗|身份证|密码|验证码|门牌号|街道|小区|楼栋|单元|室号|(?:路|街|巷|胡同)(?:口|\d|[一二三四五六七八九十]+号|$)|\d+\s*(?:号|栋|楼|室)|\b(?:password|passcode|verification code|\d+\s+\w+.*\b(?:street|road|avenue|lane|drive|st|rd|ave))\b",
+                    r"测试一下|能不能|能否|可以吗|身份证|密码|验证码|门牌号|街道|小区|楼栋|单元|室号|(?:路|街|巷|胡同)(?:口|\d|[一二三四五六七八九十]+号|$)|\d+\s*(?:号|栋|楼|室)|\b(?:password|passcode|verification code|api[ _-]?key|access token|\d+\s+\w+.*\b(?:street|road|avenue|lane|drive|st|rd|ave))\b",
                     statement,
                     re.IGNORECASE,
                 )
@@ -596,15 +646,13 @@ def apply_plan(
                 kind == "preference"
                 and not _NOTE_TASTE.fullmatch(statement)
                 and not _NOTE_ROUTINE.fullmatch(statement)
-                and (
-                    not _NOTE_PREFERENCE.match(statement)
-                    or not re.search(
-                        r"叫我|称呼我|发消息|发语音|回复|跟我|和我|聊天|语气|敬语|称呼|开口|说话|感叹号|打扰|提起|话题|联系我|\b(?:call me|message me|reply|address me|contact me)\b",
-                        statement,
-                        re.IGNORECASE,
-                    )
+                and not (
+                    _NOTE_PREFERENCE.match(statement)
+                    and _NOTE_INTERACTION.search(statement)
                 )
             ):
+                continue
+            if kind == "interest" and not _NOTE_TASTE.fullmatch(statement):
                 continue
             if kind == "fact" and not (
                 _NOTE_FACT.match(statement) or _NOTE_LIFE_FACT.fullmatch(statement)
