@@ -38,6 +38,14 @@ def make_plugin():
     plugin.revisions = {}
     plugin.running = {}
     plugin.chat_tasks = {}
+    plugin.inbound_evidence = {}
+    plugin.chat_note_evidence = {}
+    plugin.chat_note_conversation_ids = {}
+    plugin.chat_note_tasks = {}
+    plugin.chat_note_retry_after = {}
+    plugin.chat_note_last_added = {}
+    plugin.note_impression_tasks = {}
+    plugin.note_impression_revisions = {}
     plugin.busy = {}
     plugin.save = AsyncMock()
     plugin.context = SimpleNamespace(
@@ -491,6 +499,85 @@ async def test_read_work_is_scoped_to_indexed_text_and_reads_manuscript_by_id(
     assert not json.loads(await reader.call(None, work_id="../private.txt"))["ok"]
     with pytest.raises(ValueError, match="存在不同版本"):
         module.compile_chapters(state, event.unified_msg_origin, "三厘米")
+
+
+@pytest.mark.asyncio
+async def test_read_work_only_exposes_shareable_foreign_manuscripts(
+    tmp_path, monkeypatch
+):
+    import hashlib
+
+    from data.plugins.astrbot_plugin_autonomous_companion import works
+
+    plugin, state, event = make_plugin()
+    event.owner = plugin
+    source = "test:FriendMessage:other"
+    source_state = plugin.states[source] = plugin.new_state()
+    monkeypatch.setattr(works.StarTools, "get_data_dir", lambda _: tmp_path)
+    folder = tmp_path / "works" / hashlib.sha256(source.encode()).hexdigest()[:16]
+    folder.mkdir(parents=True)
+    ids = {}
+    for title, status in (
+        ("定稿", "finished"),
+        ("草稿", "drafting"),
+        ("归档", "finished"),
+        ("目录外", "finished"),
+        ("已移出", "finished"),
+    ):
+        path = (tmp_path if title == "目录外" else folder) / f"{title}.txt"
+        path.write_text(f"{title}\n\n可核对的原文。", encoding="utf-8")
+        module.register_local_work(
+            source_state, str(path), "autonomous_save_work", title, status=status
+        )
+        ids[title] = source_state["work_library"][-1]["id"]
+    source_state["library_archived"] = {"id:" + ids["归档"]: True}
+    source_state["library_removed"] = {ids["已移出"]: True}
+
+    reader = works.ReadWorkTool(event)
+    lookup = json.loads(await reader.call(None, query="《定稿》"))
+    assert [row["work_id"] for row in lookup["works"]] == [ids["定稿"]]
+    assert lookup["works"][0]["shared_from_other_session"]
+    body = json.loads(await reader.call(None, work_id=ids["定稿"], offset=4))
+    assert body["content"] == "可核对的原文。"
+    for title in ("草稿", "归档", "目录外", "已移出"):
+        assert not json.loads(await reader.call(None, query=title))["works"]
+        assert not json.loads(await reader.call(None, work_id=ids[title]))["ok"]
+    state["library_archived"] = {"id:" + ids["定稿"]: True}
+    assert not json.loads(await reader.call(None, work_id=ids["定稿"]))["ok"]
+
+
+def test_legacy_conversational_share_action_checkpoints_are_retired():
+    from data.plugins.astrbot_plugin_autonomous_companion.checkpoint import (
+        next_checkpoint,
+        retire_legacy_share_checkpoints,
+    )
+
+    titles = (
+        "分享今天写的短文《下午三点以后》，作为自己的近况",
+        "分享刚写好的《下午三点以后》，换掉反复提的调色话题",
+        "分享已定稿的短文《下午三点以后》",
+    )
+    records = {
+        str(i): {
+            "task": title,
+            "pending": True,
+            "cid": "cid",
+            "contract": {"mode": "action"},
+        }
+        for i, title in enumerate(titles)
+    }
+    other = {"task": "分享《成稿》后发送邮件", "pending": True, "cid": "cid"}
+    state = {
+        "execution_checkpoints": {**records, "other": other},
+        "execution_checkpoint": dict(records["0"]),
+        "future_task": titles[0],
+    }
+    assert next_checkpoint(state, "cid") is other
+    retire_legacy_share_checkpoints(state)
+    assert all(not record["pending"] for record in records.values())
+    assert not state["execution_checkpoint"]["pending"]
+    assert not state["future_task"]
+    assert other["pending"]
 
 
 @pytest.mark.asyncio
@@ -1104,6 +1191,15 @@ def test_fenced_control_is_accepted():
     )
 
 
+def test_chat_planning_accepts_json_followed_by_model_explanation():
+    assert module.parse_chat_planning_object(
+        '{"note_updates": []}\n整理完成，未发现新的长期信息。'
+    ) == {"note_updates": []}
+    assert module.parse_chat_planning_object(
+        '```json\n{"note_updates": []}\n```\n整理完成。'
+    ) == {"note_updates": []}
+
+
 @pytest.mark.asyncio
 async def test_web_action_uses_real_astrbot_request_json_contract():
     from starlette.requests import Request
@@ -1276,6 +1372,9 @@ async def test_inbound_cancels_running_and_clears_continuation():
     assert task.cancelled()
     assert not state["next_task"]
     assert state["identity"]["bot_id"] == "bot"
+    note_task = plugin.chat_note_tasks.pop(event.unified_msg_origin)
+    note_task.cancel()
+    await asyncio.gather(note_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -1310,6 +1409,10 @@ async def test_dispatch_appends_assistant_only_and_records_memory():
         {"role": "assistant", "content": "hello"},
     ]
     bridge.record_visible_turn.assert_awaited_once()
+    recorded = bridge.record_visible_turn.call_args.kwargs
+    assert recorded["role"] == "assistant"
+    assert recorded["content"] == "hello"
+    assert recorded["metadata"]["cid"] == "cid"
 
 
 @pytest.mark.asyncio
@@ -1908,31 +2011,836 @@ async def test_event_arriving_during_generation_is_retained():
 
 
 @pytest.mark.asyncio
-async def test_chat_planning_stores_real_preferences_and_project(monkeypatch):
+async def test_chat_note_review_is_independent_of_project_planning(monkeypatch):
     plugin, state, event = make_plugin()
     monkeypatch.setattr(module.asyncio, "sleep", AsyncMock())
     event.get_message_str = lambda: "以后聊天请叫我小满。"
+    plugin.chat_note_evidence[event.unified_msg_origin] = [
+        (1, "以后聊天请叫我小满。", time.time() - 30)
+    ]
+    plugin.revisions[event.unified_msg_origin] = 1
     plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
-    plugin.context.llm_generate.return_value = SimpleNamespace(
-        completion_text=json.dumps(
-            {
-                "future_task": "write a story",
-                "project_updates": [{"title": "Story", "next_step": "draft"}],
-                "note_updates": [
-                    {
-                        "key": "称呼",
-                        "value": "她的称呼是小满",
-                        "kind": "preference",
-                        "evidence": "以后聊天请叫我小满",
-                    }
-                ],
-            }
-        )
+    plugin.context.llm_generate.side_effect = [
+        SimpleNamespace(
+            completion_text=json.dumps(
+                {
+                    "future_task": "write a story",
+                    "project_updates": [{"title": "Story", "next_step": "draft"}],
+                    "note_updates": [
+                        {
+                            "key": "称呼",
+                            "value": "她的称呼是小满",
+                            "kind": "preference",
+                            "evidence": "以后聊天请叫我小满",
+                        }
+                    ],
+                }
+            )
+        ),
+        SimpleNamespace(
+            completion_text=json.dumps(
+                {
+                    "note_updates": [
+                        {
+                            "key": "称呼",
+                            "value": "她的称呼是小满",
+                            "kind": "preference",
+                            "evidence": "以后聊天请叫我小满",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        ),
+    ]
+    plugin.schedule_user_impression = lambda *_: None
+    await plugin.plan_from_chat(
+        event,
+        "I could write one.",
+        1,
+        user_texts_override=["以后聊天请叫我小满。"],
     )
-    await plugin.plan_from_chat(event, "I could write one.", 0)
+    await plugin.review_chat_note_evidence(event.unified_msg_origin)
     assert state["future_task"] == "write a story"
     assert state["notes"]["以后聊天请叫我小满"]["value"] == "以后聊天请叫我小满"
     assert state["notes"]["以后聊天请叫我小满"]["kind"] == "preference"
+
+
+@pytest.mark.asyncio
+async def test_chat_note_is_saved_even_when_an_unrelated_plan_field_is_invalid(
+    monkeypatch,
+):
+    plugin, state, event = make_plugin()
+    monkeypatch.setattr(module.asyncio, "sleep", AsyncMock())
+    event.get_message_str = lambda: "我希望你回答更简洁。"
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    plugin.chat_note_evidence[event.unified_msg_origin] = [
+        (1, "我希望你回答更简洁。", time.time() - 30)
+    ]
+    plugin.revisions[event.unified_msg_origin] = 1
+    plugin.context.llm_generate.side_effect = [
+        SimpleNamespace(
+            completion_text=json.dumps(
+                {
+                    "note_updates": [
+                        {
+                            "key": "回答方式",
+                            "value": "更简洁",
+                            "kind": "preference",
+                            "evidence": "我希望你回答更简洁。",
+                        }
+                    ],
+                    "project_updates": [{"id": "unknown-project", "progress": "bad"}],
+                },
+                ensure_ascii=False,
+            )
+        ),
+        SimpleNamespace(
+            completion_text=json.dumps(
+                {
+                    "note_updates": [
+                        {
+                            "key": "回答方式",
+                            "value": "更简洁",
+                            "kind": "preference",
+                            "evidence": "我希望你回答更简洁。",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        ),
+    ]
+    plugin.schedule_user_impression = lambda *_: None
+
+    await plugin.plan_from_chat(
+        event,
+        "明白。",
+        1,
+        user_texts_override=["我希望你回答更简洁。"],
+    )
+    assert not state["notes"]
+    assert state["projects"] == []
+    await plugin.review_chat_note_evidence(event.unified_msg_origin)
+
+    assert state["notes"]["我希望你回答更简洁。"]["value"] == "我希望你回答更简洁。"
+    assert plugin.context.llm_generate.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_chat_note_review_keeps_new_messages_while_model_is_running(monkeypatch):
+    plugin, state, event = make_plugin()
+    first = "我希望你回复更简洁。"
+    second = "我希望你回复时先给结论。"
+    origin = event.unified_msg_origin
+    plugin.chat_note_evidence[origin] = [(1, first, time.time() - 30)]
+    plugin.revisions[origin] = 1
+    plugin.schedule_user_impression = lambda *_: None
+    monkeypatch.setattr(module.asyncio, "sleep", AsyncMock())
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def generate(**_kwargs):
+        if not started.is_set():
+            started.set()
+            await finish.wait()
+            text = first
+        else:
+            text = second
+        return SimpleNamespace(
+            completion_text=json.dumps(
+                {
+                    "note_updates": [
+                        {
+                            "key": "回复方式",
+                            "value": text,
+                            "kind": "preference",
+                            "evidence": text,
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    plugin.context.llm_generate.side_effect = generate
+    plugin.queue_chat_note_review(origin)
+    task = plugin.chat_note_tasks[origin]
+    await started.wait()
+    plugin.chat_note_evidence[origin].append((2, second, time.time() - 30))
+    plugin.revisions[origin] = 2
+    plugin.queue_chat_note_review(origin)
+    assert not task.cancelled()
+    finish.set()
+    await task
+
+    assert state["notes"][first]["value"] == first
+    assert state["notes"][second]["value"] == second
+    assert origin not in plugin.chat_note_evidence
+
+
+@pytest.mark.asyncio
+async def test_chat_note_review_keeps_evidence_after_repeated_model_failure(
+    monkeypatch,
+):
+    plugin, _, event = make_plugin()
+    origin = event.unified_msg_origin
+    evidence = "我希望你回复更简洁。"
+    plugin.chat_note_evidence[origin] = [(1, evidence, time.time() - 30)]
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    plugin.context.llm_generate.side_effect = RuntimeError("provider unavailable")
+    monkeypatch.setattr(module.asyncio, "sleep", AsyncMock())
+
+    await plugin.review_chat_note_evidence(origin)
+
+    assert plugin.context.llm_generate.await_count == 3
+    assert plugin.chat_note_evidence[origin][0][1] == evidence
+    assert plugin.chat_note_retry_after[origin] > time.time()
+
+
+@pytest.mark.asyncio
+async def test_daily_notes_survive_empty_model_results_and_storage_round_trip(tmp_path):
+    plugin, state, event = make_plugin()
+    origin = event.unified_msg_origin
+    storage = tmp_path / "state.json"
+    refreshes = []
+
+    async def put(key, value):
+        assert key == "state_v1"
+        storage.write_text(json.dumps(value), encoding="utf-8")
+
+    plugin.store_lock = asyncio.Lock()
+    plugin.put_kv_data = put
+    plugin.save = module.AutonomousCompanion.save.__get__(plugin)
+    plugin.schedule_user_impression = refreshes.append
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text='{"note_updates":[]}'
+    )
+
+    async def review(*messages):
+        for message in messages:
+            event.get_message_str = lambda text=message: text
+            await plugin.observe(event)
+        plugin.chat_note_evidence[origin] = [
+            (revision, text, at - 25)
+            for revision, text, at in plugin.chat_note_evidence[origin]
+        ]
+        await asyncio.wait_for(plugin.chat_note_tasks[origin], 2)
+        assert origin not in plugin.chat_note_evidence
+        return json.loads(storage.read_text(encoding="utf-8"))[origin]
+
+    drink = "小梨，我平时喝咖啡不加糖。"
+    saved = await review(drink, "我最爱吃辣！", "发给我看看")
+    assert {n["value"] for n in saved["notes"].values()} == {drink, "我最爱吃辣！"}
+    assert all(n["confirmed"] for n in saved["notes"].values())
+    assert saved["last_note_review"]["added"] == 2
+    assert saved["last_note_review"]["local"] == 2
+    assert refreshes == [origin]
+
+    repeated = await review("我平时喝咖啡不加糖", "我最爱吃辣。")
+    assert repeated["notes"] == saved["notes"]
+    assert repeated["last_note_review"]["unchanged"] == 2
+    assert refreshes == [origin]
+    assert state["notes"] == repeated["notes"]
+
+
+@pytest.mark.asyncio
+async def test_chat_notes_recover_only_direct_habits_and_respect_withdrawals():
+    plugin, state, event = make_plugin()
+    origin = event.unified_msg_origin
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    plugin.schedule_user_impression = lambda *_: None
+    statements = [
+        "我一直喝的一款卡布奇诺，家里人带来的",
+        "其实我一般4点醒",
+        "别一直重复",
+        "我今天想吃火锅",
+        "我朋友说，我喜欢喝绿茶",
+        "如果我爱吃辣，会怎么样？",
+        "我喜欢咖啡吗？",
+        "我不喜欢又",
+        "我喜欢奶茶，这是测试。",
+        "我喜欢草莓。",
+        "刚才那句是假的，别记。",
+        "我喜欢用密码123456。",
+    ]
+    plugin.chat_note_evidence[origin] = [
+        (index, text, time.time() - 30) for index, text in enumerate(statements)
+    ]
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text=json.dumps(
+            {
+                "note_updates": [
+                    {"key": "口味", "value": text, "evidence": text, "kind": "interest"}
+                    for text in (
+                        "我不喜欢又",
+                        "我喜欢奶茶",
+                        "我喜欢草莓。",
+                        "我喜欢咖啡",
+                    )
+                ]
+            }
+        )
+    )
+    await plugin.review_chat_note_evidence(origin)
+    assert {n["value"] for n in state["notes"].values()} == {
+        "我一直喝的一款卡布奇诺",
+        "其实我一般4点醒",
+        "别一直重复",
+    }
+
+
+@pytest.mark.asyncio
+async def test_chat_note_review_retries_without_crossing_conversation_boundaries():
+    plugin, state, event = make_plugin()
+    origin = event.unified_msg_origin
+    plugin.schedule_user_impression = lambda *_: None
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text='{"note_updates":[]}'
+    )
+    lookup = plugin.context.conversation_manager.get_curr_conversation_id
+    plugin.chat_note_conversation_ids[origin] = event.cid
+    original = [(1, "我爱喝红茶", time.time() - 25)]
+    plugin.chat_note_evidence[origin] = original.copy()
+    lookup.side_effect = OSError("unavailable")
+    await plugin.review_chat_note_evidence(origin)
+    assert plugin.chat_note_evidence[origin] == original
+    assert plugin.chat_note_retry_after[origin] > time.time()
+    plugin.context.llm_generate.assert_not_awaited()
+
+    lookup.side_effect = None
+    lookup.return_value = "different-chat"
+    await plugin.review_chat_note_evidence(origin)
+    assert origin not in plugin.chat_note_evidence
+    assert origin not in plugin.chat_note_retry_after
+    assert not state["notes"]
+    plugin.context.llm_generate.assert_not_awaited()
+
+    event.cid = "different-chat"
+    event.get_message_str = lambda: "我喜欢听爵士乐"
+    state.update(pause_mode="all", pause_until=time.time() + 60)
+    await plugin.observe(event)
+    assert origin not in plugin.chat_note_evidence
+    assert origin not in plugin.chat_note_tasks
+
+
+@pytest.mark.asyncio
+async def test_missing_note_array_does_not_swallow_an_explicit_habit(monkeypatch):
+    plugin, state, event = make_plugin()
+    origin = event.unified_msg_origin
+    monkeypatch.setattr(module.asyncio, "sleep", AsyncMock())
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    plugin.context.llm_generate.return_value = SimpleNamespace(completion_text="{}")
+    refreshes = []
+    plugin.schedule_user_impression = refreshes.append
+    message = "我平时喝咖啡不加糖"
+    plugin.chat_note_evidence[origin] = [(1, message, time.time() - 26)]
+    await plugin.review_chat_note_evidence(origin)
+    assert state["last_note_review"]["model_failed"]
+    assert state["notes"]["咖啡"]["value"] == message
+    assert plugin.chat_note_evidence[origin]
+
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text=json.dumps(
+            {
+                "note_updates": [
+                    {
+                        "key": "咖啡",
+                        "kind": "interest",
+                        "value": "爱加糖",
+                        "evidence": message,
+                    }
+                ]
+            }
+        )
+    )
+    await plugin.review_chat_note_evidence(origin)
+    assert len(state["notes"]) == 1
+    assert state["notes"]["咖啡"]["value"] == message
+    assert not state["last_note_review"]["model_failed"]
+    assert origin not in plugin.chat_note_evidence
+    assert refreshes == [origin]
+
+
+@pytest.mark.asyncio
+async def test_a_single_adjacent_retraction_excludes_the_note_until_confirmation():
+    plugin, state, event = make_plugin()
+    origin = event.unified_msg_origin
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text='{"note_updates":[]}'
+    )
+    refreshes = []
+    plugin.schedule_user_impression = refreshes.append
+    now = time.time()
+    text = "每次整理资料都保留来源。"
+    for revision, message, at in (
+        (1, text, now - 82),
+        (2, "这个是测试插件的能力", now - 30),
+    ):
+        plugin.chat_note_evidence[origin] = [(revision, message, at)]
+        await plugin.review_chat_note_evidence(origin)
+        if revision == 1:
+            assert text in plugin.user_notes_context(state)
+            assert module.impression_notes(state)
+
+    (key,) = state["notes"]
+    assert state["notes"][key]["confirmed"] is False
+    assert text not in plugin.user_notes_context(state)
+    assert not module.impression_notes(state)
+    assert refreshes == [origin, origin]
+    await module.CompanionPageAPI(plugin).perform(
+        {"action": "note_confirm", "umo": origin, "key": key, "confirmed": True}
+    )
+    assert text in plugin.user_notes_context(state)
+    assert len(module.impression_notes(state)) == 1
+
+
+def test_daily_changes_require_one_matching_unprotected_subject_and_scope():
+    def collect(notes, *messages):
+        return module.review_note_updates(
+            notes, [], list(messages), "", collect_daily=True
+        )[0]
+
+    original = collect({}, "我爱吃辣", "我平时喝咖啡不加糖", "我一般4点醒")
+    assert len(original) == 3
+    changed = collect(original, "我不喜欢吃辣了", "我平时喝咖啡加糖", "我一般5点醒")
+    assert set(changed) == set(original)
+    for key, row in changed.items():
+        assert row["previous"] == original[key]["value"]
+        assert row["created_at"] == original[key]["created_at"]
+    assert len(collect(changed, "我平时喝咖啡加冰", "我每天7点起床")) == 5
+    for key, row in changed.items():
+        if row["kind"] == "interest":
+            row["pinned"] = True
+        else:
+            row["source"] = "manual"
+    assert (
+        collect(changed, "我喜欢吃辣", "我平时喝咖啡不加糖", "我一般6点醒") == changed
+    )
+
+
+@pytest.mark.asyncio
+async def test_casual_opinions_keep_the_quote_and_ignore_temporary_instructions():
+    plugin, state, event = make_plugin()
+    origin = event.unified_msg_origin
+    state["identity"] = {"user_name": "小林"}
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    refreshes = []
+    plugin.schedule_user_impression = refreshes.append
+
+    async def review(messages, candidates):
+        plugin.chat_note_evidence[origin] = [
+            (i, text, time.time() - 30) for i, text in enumerate(messages)
+        ]
+        plugin.context.llm_generate.return_value = SimpleNamespace(
+            completion_text=json.dumps({"note_updates": candidates})
+        )
+        await plugin.review_chat_note_evidence(origin)
+
+    coffee = "我喜欢喝咖啡哦"
+    await review(
+        [coffee],
+        [
+            {
+                "key": "喜欢喝咖啡",
+                "value": "喜欢喝咖啡",
+                "kind": "interest",
+                "evidence": coffee,
+                "confirmed": True,
+            }
+        ],
+    )
+    (drink,) = state["notes"].values()
+    assert drink["evidence"] == coffee
+    assert drink["title"] == "咖啡口味"
+    assert drink["summary"] == "小林喜欢喝咖啡。"
+    temporary = "梨不要主动去写"
+    game = "还有丝之歌很好玩"
+    messages = [
+        temporary,
+        "我试试插件可以自动写吗",
+        "没在喝，刚和朋友玩了深海迷航",
+        game,
+    ]
+    await review(
+        messages,
+        [
+            {
+                "key": "不主动写便签",
+                "value": temporary,
+                "kind": "preference",
+                "evidence": temporary,
+                "confirmed": True,
+            },
+            {
+                "key": "喜欢丝之歌",
+                "value": game,
+                "kind": "interest",
+                "evidence": game,
+                "confirmed": True,
+            },
+        ],
+    )
+    assert len(state["notes"]) == 2
+    saved = state["notes"]["丝之歌"]
+    assert saved["evidence"] == game
+    assert saved["kind"] == "interest" and saved["confirmed"]
+    assert saved["summary"] == "小林觉得丝之歌很好玩。"
+    assert state["last_note_review"]["rejected"] == 1
+    await review(["我喜欢喝咖啡", "《丝之歌》真的很好玩！"], [])
+    assert len(state["notes"]) == 2
+    assert state["last_note_review"]["unchanged"] == 2
+    assert refreshes == [origin, origin]
+    await review(["丝之歌不好玩了"], [])
+    assert state["notes"]["丝之歌"]["previous"] == game
+    assert state["notes"]["丝之歌"]["evidence"] == "丝之歌不好玩了"
+    assert refreshes == [origin, origin, origin]
+    await review(["我喜欢看篮球", "我不喜欢玩篮球"], [])
+    assert {row["value"] for row in state["notes"].values()} >= {
+        "我喜欢看篮球",
+        "我不喜欢玩篮球",
+    }
+
+
+@pytest.mark.asyncio
+async def test_verified_notes_do_not_need_stock_phrases_or_trust_a_model_rewrite():
+    plugin, state, event = make_plugin()
+    origin = event.unified_msg_origin
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    state["identity"] = {"user_name": "小林"}
+    refreshes = []
+    plugin.schedule_user_impression = refreshes.append
+    messages = [
+        "磨砂纸摸起来那种沙沙的阻力太戳我的点了",
+        "一戴入耳式耳机耳朵就疼",
+        "聊到难过的事陪我安静坐会儿就够了",
+    ]
+    candidates = [
+        {
+            "key": "纸张触感",
+            "kind": "interest",
+            "value": "对方喜欢磨砂纸摸起来沙沙的阻力感。",
+        },
+        {"key": "耳机", "kind": "fact", "value": "对方因耳病每天只能用外放。"},
+        {
+            "key": "难过时的陪伴",
+            "kind": "preference",
+            "value": "对方聊到难过的事时，希望有人安静地陪一会儿。",
+        },
+    ]
+    for candidate, message in zip(candidates, messages, strict=True):
+        candidate.update(evidence=message, confirmed=True)
+    decisions = [
+        {"index": 0, "verdict": "interest", "subject": "磨砂纸", "supported": True},
+        {"index": 1, "verdict": "fact", "subject": "入耳式耳机", "supported": False},
+        {"index": 2, "verdict": "preference", "subject": "难过的事", "supported": True},
+    ]
+    plugin.chat_note_evidence[origin] = [
+        (i, text, time.time() - 30) for i, text in enumerate(messages)
+    ]
+    plugin.context.llm_generate.side_effect = [
+        SimpleNamespace(completion_text=json.dumps({"note_updates": candidates})),
+        SimpleNamespace(completion_text=json.dumps({"checks": decisions})),
+    ]
+    await plugin.review_chat_note_evidence(origin)
+    assert refreshes == [origin]
+    assert {n["evidence"] for n in state["notes"].values()} == set(messages)
+    assert state["last_note_review"]["semantic"] == 3
+    assert state["notes"]["磨砂纸"]["title"] == "纸张触感"
+    assert state["notes"]["磨砂纸"]["summary"] == "小林喜欢磨砂纸摸起来沙沙的阻力感。"
+    assert state["notes"]["入耳式耳机"]["value"] == messages[1]
+    assert "耳病" not in json.dumps(state, ensure_ascii=False)
+    assert "外放" not in plugin.user_notes_context(state)
+    assert len(module.impression_notes(state)) == 3
+    assert plugin.context.llm_generate.await_count == 2
+    assert not plugin.context.send_message.called
+
+
+def test_checked_details_survive_short_repetitions_and_follow_up_questions():
+    from data.plugins.astrbot_plugin_autonomous_companion.note_cards import NoteCheck
+
+    short = "我喜欢喝咖啡哦"
+    notes, _ = module.review_note_updates({}, [], [short], "", collect_daily=True)
+    detail = "我喜欢喝咖啡，尤其是带有坚果香气的深烘豆"
+    opinion = "这首歌《橘海》确实很对我的胃口"
+    messages = [detail, opinion + "，你觉得呢？"]
+    proposals = [
+        {
+            "key": "咖啡口味",
+            "kind": "interest",
+            "evidence": detail,
+            "confirmed": True,
+            "value": "对方喜欢喝咖啡，尤其偏爱有坚果香气的深烘豆。",
+        },
+        {
+            "key": "橘海",
+            "kind": "interest",
+            "evidence": messages[1],
+            "confirmed": True,
+            "value": "对方觉得《橘海》很合口味。",
+        },
+    ]
+    notes, counts = module.review_note_updates(
+        notes,
+        proposals,
+        messages,
+        "",
+        collect_daily=True,
+        checks={
+            0: NoteCheck("interest", True, "咖啡", ""),
+            1: NoteCheck("interest", True, "橘海", ""),
+        },
+    )
+    assert (counts["added"], counts["updated"]) == (1, 1)
+    assert notes["咖啡"]["previous"] == short
+    assert notes["咖啡"]["evidence"] == detail
+    assert "坚果香气" in notes["咖啡"]["summary"]
+    assert notes["橘海"]["evidence"] == opinion
+    repeated, counts = module.review_note_updates(
+        notes, [], ["我喜欢喝咖啡"], "", collect_daily=True
+    )
+    assert repeated == notes and counts["unchanged"] == 1
+
+
+@pytest.mark.asyncio
+async def test_second_review_cannot_write_after_a_conversation_switch():
+    plugin, state, event = make_plugin()
+    origin = event.unified_msg_origin
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    text = "薄荷味的东西我一概绕道走"
+    plugin.chat_note_evidence[origin] = [(1, text, time.time() - 22)]
+    plugin.chat_note_conversation_ids[origin] = event.cid
+    plugin.schedule_user_impression = lambda *_: pytest.fail("unexpected profile write")
+
+    async def generate(**kwargs):
+        if kwargs["system_prompt"] == module.CHAT_NOTE_PROMPT:
+            response = {
+                "note_updates": [
+                    {
+                        "key": "薄荷口味",
+                        "value": "对方不喜欢薄荷味。",
+                        "kind": "interest",
+                        "evidence": text,
+                        "confirmed": True,
+                    }
+                ]
+            }
+        else:
+            plugin.context.conversation_manager.get_curr_conversation_id.return_value = "other"
+            response = {
+                "checks": [
+                    {
+                        "index": 0,
+                        "verdict": "interest",
+                        "supported": True,
+                        "subject": "薄荷",
+                        "stance": "dislike",
+                    }
+                ]
+            }
+        return SimpleNamespace(completion_text=json.dumps(response))
+
+    plugin.context.llm_generate.side_effect = generate
+    await plugin.review_chat_note_evidence(origin)
+    assert plugin.context.llm_generate.await_count == 2
+    assert not state["notes"] and "last_note_review" not in state
+    assert origin not in plugin.chat_note_evidence
+
+
+def test_model_verification_cannot_bypass_ownership_privacy_or_scope():
+    from data.plugins.astrbot_plugin_autonomous_companion.note_cards import NoteCheck
+
+    for message, quote in (
+        ("你觉得这支香水怎么样？", "你觉得这支香水怎么样"),
+        ("我朋友喜欢这支香水", "我朋友喜欢这支香水"),
+        ("你喜欢喝咖啡", "你喜欢喝咖啡"),
+        ("梨，你最喜欢无糖茶", "你最喜欢无糖茶"),
+        ("我记得你偏爱白桃", "我记得你偏爱白桃"),
+        ("你的爱好是听音乐", "你的爱好是听音乐"),
+        ("你最喜欢的饮料是红茶", "你最喜欢的饮料是红茶"),
+        ("你喜欢我买的蛋糕", "你喜欢我买的蛋糕"),
+        ("你喜欢我喜欢的香水", "你喜欢我喜欢的香水"),
+        ("梨，你说你最爱喝红茶", "你说你最爱喝红茶"),
+        ("小梨你喜欢吃草莓", "小梨你喜欢吃草莓"),
+        ("听说，红茶很好喝", "红茶很好喝"),
+        ("刚和朋友玩了深海迷航", "刚和朋友玩了深海迷航"),
+        ("我不喜欢这个颜色", "喜欢这个颜色"),
+        ("我喜欢喝果茶，但只在夏天", "我喜欢喝果茶"),
+        ("我家住在幸福路23号", "我家住在幸福路23号"),
+        ("我喜欢吃草莓，别记下来", "我喜欢吃草莓"),
+        ("这个是假设，汽车模型很耐玩", "汽车模型很耐玩"),
+        ("老王说，扑克牌很好玩", "扑克牌很好玩"),
+        ("想知道星露谷好不好玩", "想知道星露谷好不好玩"),
+    ):
+        candidate = {
+            "key": "标题",
+            "kind": "interest",
+            "value": "对方喜欢这件事。",
+            "evidence": quote,
+            "confirmed": True,
+        }
+        saved, _ = module.review_note_updates(
+            {},
+            [candidate],
+            [message],
+            "",
+            collect_daily=True,
+            checks={0: NoteCheck("interest", True, quote[-2:], "")},
+        )
+        assert not saved, message
+
+
+def test_user_choices_can_mention_the_character_without_inheriting_her_tastes():
+    from data.plugins.astrbot_plugin_autonomous_companion.note_cards import NoteCheck
+
+    for text, kind, subject, keep in (
+        ("你平时都喝拿铁", "fact", "拿铁", False),
+        ("我更喜欢你直接给我重点", "preference", "重点", True),
+        ("你老是重复提醒让我很烦", "preference", "提醒", True),
+        ("你习惯发一大段文字，这样我看着特别累", "preference", "文字", True),
+        ("你每次发歌都只发一首就好", "preference", "发歌", True),
+        ("你喜欢我叫你小梨", "preference", "小梨", False),
+        ("你喜欢喝咖啡，我更喜欢红茶", "interest", "红茶", True),
+        ("我喜欢你写的《天窗》里那缕光", "interest", "那缕光", True),
+        ("你喜欢的那首曲子真好听", "interest", "曲子", True),
+    ):
+        candidate = {
+            "key": subject,
+            "kind": kind,
+            "value": text,
+            "evidence": text,
+            "confirmed": True,
+        }
+        notes, _ = module.review_note_updates(
+            {},
+            [candidate],
+            [text],
+            "梨",
+            collect_daily=True,
+            checks={0: NoteCheck(kind, False, subject, "")},
+        )
+        assert bool(notes) is keep, text
+        if keep:
+            assert next(iter(notes.values()))["evidence"] == text
+
+
+def test_two_speakers_keep_the_quote_but_only_the_users_side_reaches_the_profile():
+    for text, own, other in (
+        ("梨，你喜欢喝咖啡，而我喜欢红茶。", "我喜欢红茶", "咖啡"),
+        ("我喜欢红茶，但你喜欢咖啡", "我喜欢红茶", "咖啡"),
+        ("你爱喝咖啡，我喜欢红茶，但只在冬天", "我喜欢红茶，但只在冬天", "咖啡"),
+        ("你喜欢咖啡，但我不喜欢咖啡", "我不喜欢咖啡", "咖啡"),
+        ("你喜欢咖啡我更喜欢红茶", "我更喜欢红茶", "咖啡"),
+        ("我喜欢红茶而你喜欢咖啡", "我喜欢红茶", "咖啡"),
+    ):
+        candidate = {
+            "key": other,
+            "kind": "interest",
+            "value": "对方喜欢喝咖啡。",
+            "evidence": text,
+            "confirmed": True,
+        }
+        decision = {
+            "index": 0,
+            "owner": "user",
+            "verdict": "interest",
+            "supported": True,
+            "subject": other,
+            "stance": "like",
+        }
+        notes, _ = module.review_note_updates(
+            {},
+            [candidate],
+            [text],
+            "梨",
+            collect_daily=True,
+            checks=module.parse_note_checks({"checks": [decision]}, {0: candidate}),
+        )
+        (note,) = notes.values()
+        assert note["value"] == own and note["evidence"] == text
+        assert note["summary"] != candidate["value"]
+        rows = module.impression_notes({"notes": notes})
+        assert rows[0]["value"] == own and rows[0]["speaker"] == "user"
+        assert module.card_input([note], [], "小满")["notes"][0]["quote"] == own
+        if other not in own:
+            assert other not in json.dumps(rows, ensure_ascii=False)
+        else:
+            assert "不喜欢" in note["summary"] and note["taste_stance"] == "dislike"
+
+    first = "你喜欢咖啡，我更喜欢红茶"
+    original, _ = module.review_note_updates({}, [], [first], "", collect_daily=True)
+    assert original["红茶"]["value"] == "我更喜欢红茶"
+    assert original["红茶"]["evidence"] == first
+    repeated, counts = module.review_note_updates(
+        original, [], ["我更喜欢红茶，你喜欢咖啡"], "", collect_daily=True
+    )
+    assert repeated == original and counts["unchanged"] == 1
+    updated, counts = module.review_note_updates(
+        original, [], ["你喜欢咖啡，我不喜欢红茶了"], "", collect_daily=True
+    )
+    assert counts["updated"] == 1 and counts["added"] == 0
+    assert updated["红茶"]["previous"] == "我更喜欢红茶"
+    assert updated["红茶"]["value"] == "我不喜欢红茶了"
+    assert not module.review_note_updates(
+        {}, [], ["你每次喝咖啡都加糖"], "", collect_daily=True
+    )[0]
+
+    for owner in ("other", "unclear"):
+        text = "喜欢重烘焙咖啡的是隔壁小林"
+        candidate.update(evidence=text)
+        checks = module.parse_note_checks(
+            {"checks": [dict(decision, owner=owner)]}, {0: candidate}
+        )
+        assert checks[0].verdict == "skip"
+        assert not module.review_note_updates(
+            {}, [candidate], [text], "梨", collect_daily=True, checks=checks
+        )[0]
+
+
+def test_chat_note_evidence_is_checked_per_user_message():
+    reported = "我朋友说‘我喜欢爵士’"
+    preference = "我更喜欢你直接给我重点"
+    state = {}
+    module.apply_plan(
+        state,
+        {
+            "note_updates": [
+                {
+                    "key": "回答方式",
+                    "value": preference,
+                    "kind": "preference",
+                    "evidence": preference,
+                }
+            ]
+        },
+        user_text="\n".join((reported, preference)),
+        user_texts=[reported, preference],
+    )
+    assert state["notes"][preference]["value"] == preference
+
+
+def test_chat_note_keeps_complete_scoped_preference_sentence():
+    text = "交付表格时，先给预览。"
+    state = {}
+    module.apply_plan(
+        state,
+        {
+            "note_updates": [
+                {
+                    "key": "表格交付",
+                    "value": "先给预览",
+                    "kind": "preference",
+                    "evidence": text,
+                }
+            ]
+        },
+        user_text=text,
+    )
+    assert state["notes"][text]["value"] == text
 
 
 @pytest.mark.asyncio
@@ -2087,8 +2995,25 @@ async def test_native_page_discovery_and_routes():
         route[0] == "/astrbot_plugin_autonomous_companion/page/config"
         for route in routes
     )
+    state = plugin.states["test:FriendMessage:123"]
+    old = {
+        "kind": "interest",
+        "value": "我喜欢喝咖啡哦",
+        "evidence": "我喜欢喝咖啡哦",
+        "confirmed": True,
+        "source": "chat",
+    }
+    state["identity"] = {"user_name": "小林"}
+    state["notes"] = {"喝咖啡哦": old.copy(), "手写": dict(old, source="manual")}
+    signature = module.user_impression_signature(state)
     snapshot = await page.snapshot()
     assert snapshot["data"]["targets"] == ["test:FriendMessage:123"]
+    cards = snapshot["data"]["sessions"][0]["state"]["notes"]
+    assert cards["喝咖啡哦"]["title"] == "咖啡口味"
+    assert cards["喝咖啡哦"]["summary"] == "小林喜欢喝咖啡。"
+    assert "summary" not in cards["手写"]
+    assert state["notes"]["喝咖啡哦"] == old
+    assert module.user_impression_signature(state) == signature
 
 
 def attach_companion(plugin, *, allowed=True):
@@ -2400,6 +3325,7 @@ async def test_manual_outbox_dispatch_tracks_success_or_uncertainty(fails):
     else:
         await page.perform(body)
         assert state["outbox"][0]["status"] == "sent"
+    assert plugin.prepare.await_args.kwargs["memory_enabled"] is False
     assert event.unified_msg_origin not in plugin.running
     with pytest.raises(ValueError):
         await page.perform(body)
@@ -2518,6 +3444,7 @@ def test_pinned_notes_survive_updates_and_are_kept_without_a_cap():
         ("我今天看到一只猫", "我今天看到一只猫", "fact"),
         ("我朋友说，我养了只猫", "我养了只猫", "fact"),
         ("我叫他来聊天", "我叫他来聊天", "fact"),
+        ("我希望你帮我回答一下这道题。", "我希望你帮我回答一下这道题。", "preference"),
     ],
 )
 def test_unrelated_mentions_never_become_automatic_notes(text, evidence, kind):
@@ -2568,6 +3495,11 @@ def test_unrelated_mentions_never_become_automatic_notes(text, evidence, kind):
         ("When you summarize articles, always include sources.", "preference"),
         ("我不太喜欢恐怖片。", "interest"),
         ("我平时爱听游戏原声。", "interest"),
+        ("我更喜欢你直接给我重点。", "preference"),
+        ("我希望你回答更简洁。", "preference"),
+        ("我不希望你每次都先铺垫很久。", "preference"),
+        ("我不喜欢每次都要解释背景。", "preference"),
+        ("你每次先给我结论。", "preference"),
         ("我算是科幻电影爱好者。", "interest"),
         ("我通勤时不方便听语音。", "fact"),
         ("我通常用平板做笔记。", "fact"),
@@ -2586,6 +3518,84 @@ def test_clear_long_term_notes_accept_original_sentence_punctuation(text, kind):
     )
     (note,) = state["notes"].values()
     assert note["value"] == note["evidence"] == text
+    assert note["kind"] == kind
+
+
+@pytest.mark.parametrize(
+    ("message", "evidence", "kind", "bot_name", "quote"),
+    [
+        (
+            "宝贝我希望你回答更简洁。",
+            "我希望你回答更简洁",
+            "preference",
+            "",
+            "宝贝我希望你回答更简洁。",
+        ),
+        (
+            "小可爱，我不太喜欢恐怖片！",
+            "我不太喜欢恐怖片！",
+            "interest",
+            "",
+            "小可爱，我不太喜欢恐怖片！",
+        ),
+        (
+            "月栀我在青州工作。",
+            "我在青州工作",
+            "fact",
+            "月栀",
+            "月栀我在青州工作。",
+        ),
+        (
+            "@纸飞机：我8点上班然后16点下班。",
+            "我8点上班然后16点下班",
+            "fact",
+            "",
+            "@纸飞机：我8点上班然后16点下班。",
+        ),
+        (
+            "老婆，我通常用平板做笔记，写完会备份。",
+            "我通常用平板做笔记",
+            "fact",
+            "",
+            "老婆，我通常用平板做笔记",
+        ),
+        (
+            "亲爱的，以后交付表格时，先给预览。",
+            "以后交付表格时，先给预览。",
+            "preference",
+            "",
+            "亲爱的，以后交付表格时，先给预览。",
+        ),
+        (
+            "纸飞机，我喜欢喝无糖茶。",
+            "我喜欢喝无糖茶。",
+            "interest",
+            "",
+            "我喜欢喝无糖茶。",
+        ),
+    ],
+)
+def test_chat_notes_accept_literal_statements_with_vocatives(
+    message, evidence, kind, bot_name, quote
+):
+    state = {}
+    module.apply_plan(
+        state,
+        {
+            "note_updates": [
+                {
+                    "key": "模型标题",
+                    "value": "模型改写",
+                    "kind": kind,
+                    "evidence": evidence,
+                }
+            ]
+        },
+        user_text=message,
+        note_bot_name=bot_name,
+    )
+    (note,) = state["notes"].values()
+    assert note["value"] == note["evidence"] == quote
     assert note["kind"] == kind
 
 
@@ -2614,6 +3624,11 @@ def test_clear_long_term_notes_accept_original_sentence_punctuation(text, kind):
         ),
         ("我挺喜欢科幻片，是吗？", "我挺喜欢科幻片", "interest"),
         ("我挺喜欢科幻片！？", "我挺喜欢科幻片！", "interest"),
+        ("也许，我喜欢喝茶", "我喜欢喝茶", "interest"),
+        ("我没说，我喜欢吃辣", "我喜欢吃辣", "interest"),
+        ("同学说过。我喜欢咖啡。", "我喜欢咖啡。", "interest"),
+        ("我爱吃辣，别记下来", "我爱吃辣", "interest"),
+        ("我喜欢喝茶，但只在冬天。", "我喜欢喝茶", "interest"),
         ("我平时可能爱听游戏原声。", "我平时可能爱听游戏原声。", "interest"),
         ("我通勤时不方便听语音。", "我通勤时不方便听语音。", "interest"),
         (
@@ -2625,6 +3640,14 @@ def test_clear_long_term_notes_accept_original_sentence_punctuation(text, kind):
         ("交付表格时，默认用纯文本。", "默认用纯文本。", "preference"),
         ("拿不准的话，默认用纯文本。", "默认用纯文本。", "preference"),
         ("以后改叫我小满，只在私聊。", "以后改叫我小满", "preference"),
+        ("宝贝我不喜欢无糖茶。", "我喜欢无糖茶。", "preference"),
+        ("小梨我朋友喜欢爵士乐。", "我朋友喜欢爵士乐。", "interest"),
+        ("梨我朋友说，我喜欢爵士乐。", "我喜欢爵士乐。", "interest"),
+        ("亲爱的，要是我喜欢无糖茶。", "我喜欢无糖茶。", "interest"),
+        ("宝贝，这周，我希望你回答更简洁。", "我希望你回答更简洁。", "preference"),
+        ("小可爱，我8点上班然后这周16点下班。", "我8点上班然后这周16点下班。", "fact"),
+        ("梨我喜欢无糖茶吗？", "我喜欢无糖茶", "interest"),
+        ("纸飞机我喜欢喝无糖茶。", "我喜欢喝无糖茶。", "interest"),
     ],
 )
 def test_broader_notes_still_require_literal_non_sensitive_statements(
@@ -2695,6 +3718,112 @@ def test_automatic_notes_keep_literal_meaning_and_do_not_override_manual_rows():
     )
 
 
+def test_logged_work_schedule_candidate_keeps_original_wording():
+    message = "梨我是现在是8点上班然后16点下班"
+    state = {}
+    module.apply_plan(
+        state,
+        {
+            "note_updates": [
+                {
+                    "key": "上班时间",
+                    "value": "现在是8点上班、16点下班，到家比之前说的班次早；之后约提醒、算他到没到家都按这个班次来。",
+                    "kind": "fact",
+                    "evidence": "我是现在是8点上班然后16点下班",
+                    "confirmed": True,
+                }
+            ]
+        },
+        user_text=message,
+    )
+
+    assert list(state["notes"]) == ["工作时间"]
+    note = state["notes"]["工作时间"]
+    assert note["value"] == note["evidence"] == message
+    assert note["confirmed"] is True
+
+
+def test_repeated_work_schedule_updates_the_existing_fact():
+    old_schedule = "我8点上班然后15点下班"
+    message = "梨我是现在是8点上班然后16点下班"
+    state = {
+        "notes": {
+            "工作时间": {
+                "value": old_schedule,
+                "kind": "fact",
+                "confirmed": True,
+                "evidence": old_schedule,
+                "source": "chat",
+                "created_at": 1,
+                "updated_at": 2,
+                "confirmed_at": 2,
+            }
+        }
+    }
+    update = {
+        "note_updates": [
+            {
+                "key": "上班时间",
+                "value": "夸大的模型改写内容",
+                "kind": "fact",
+                "evidence": "我是现在是8点上班然后16点下班",
+                "confirmed": True,
+            }
+        ]
+    }
+
+    module.apply_plan(state, update, user_text=message)
+
+    assert list(state["notes"]) == ["工作时间"]
+    note = state["notes"]["工作时间"]
+    assert note["value"] == note["evidence"] == message
+    assert note["previous"] == old_schedule
+    assert note["created_at"] == 1
+    first_update = note["updated_at"]
+
+    repeated_message = "亲爱的，我是现在是8点上班然后16点下班"
+    repeated = {
+        "note_updates": [
+            {
+                "key": "工作时间",
+                "value": "模型改写不应覆盖原话",
+                "kind": "fact",
+                "evidence": repeated_message,
+            }
+        ]
+    }
+    module.apply_plan(state, repeated, user_text=repeated_message)
+
+    assert list(state["notes"]) == ["工作时间"]
+    note = state["notes"]["工作时间"]
+    assert note["value"] == note["evidence"] == repeated_message
+    assert note["previous"] == old_schedule
+    assert note["created_at"] == 1
+    assert note["confirmed"] is True
+    assert note["updated_at"] >= first_update
+
+
+def test_one_off_work_shift_is_not_saved_as_a_regular_schedule():
+    message = "我今天8点上班然后16点下班"
+    state = {}
+    module.apply_plan(
+        state,
+        {
+            "note_updates": [
+                {
+                    "key": "工作时间",
+                    "value": "每次都上这个班",
+                    "kind": "fact",
+                    "evidence": message,
+                    "confirmed": True,
+                }
+            ]
+        },
+        user_text=message,
+    )
+    assert not state.get("notes")
+
+
 @pytest.mark.parametrize(
     ("saved", "repeated"),
     [
@@ -2702,6 +3831,8 @@ def test_automatic_notes_keep_literal_meaning_and_do_not_override_manual_rows():
         ("聊天别用敬语。", "跟我聊天的时候不用敬语。"),
         ("默认用 Markdown。", "以后默认用markdown！"),
         ("每次整理资料都保留来源。", "凡是整理资料，一律保留来源！"),
+        ("梨以后叫我白。", "宝贝，请称呼我白！"),
+        ("@纸飞机，我喜欢喝无糖茶。", "我喜欢喝无糖茶。"),
         ("一句没在规则里的偏好。", "一句没在规则里的偏好！"),
     ],
 )
@@ -3011,15 +4142,16 @@ async def test_decision_prompt_carries_notes_and_keeps_guesses_out_of_facts():
 
 
 def test_chat_planning_prompt_limits_automatic_note_scope():
-    prompt = module.CHAT_PLANNING_PROMPT
-    assert "note_updates" in prompt
-    assert "preference_updates" not in prompt and "impression_updates" not in prompt
-    assert "只从 JSON 的 user 字段提取" in prompt
-    assert "assistant、已有 notes 和历史只是背景，不能当新证据" in prompt
-    assert "不是长期偏好或个人事实" in prompt
-    assert "不要自动删除记录" in prompt
-    assert "保留主语、否定、条件和时间限定" in prompt
-    assert "每轮最多 3 条改动" in prompt
+    plan_prompt = module.CHAT_PLANNING_PROMPT
+    note_prompt = module.CHAT_NOTE_PROMPT
+    assert "不要输出 note_updates" in plan_prompt
+    assert "note_updates" not in note_prompt.split("只输出 JSON 对象", 1)[0]
+    assert "preference_updates" not in note_prompt
+    assert "只能从 user_messages 提取" in note_prompt
+    assert "问题、猜测、转述" in note_prompt
+    assert "不要自动删除记录" in note_prompt
+    assert "保留主语、否定、条件和时间范围" in note_prompt
+    assert "每轮最多 3 条" in note_prompt
 
 
 @pytest.mark.asyncio
@@ -4929,6 +6061,29 @@ async def test_partial_task_with_media_still_sends_truthful_closing():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("draft", ["", "《旧稿》里写着我编的一句。"])
+async def test_missing_manuscript_closing_does_not_send_invented_text(draft):
+    plugin, state, event = make_plugin()
+    state["manual_plan"] = "核对《旧稿》"
+    plugin.config["natural_task_closing"] = True
+
+    async def execute(**kwargs):
+        event.action_receipts.append(
+            {
+                "tool": module.READ_WORK_TOOL,
+                "status": "observed",
+                "result": '{"ok": true, "works": [{"work_id": "draft"}]}',
+            }
+        )
+        return SimpleNamespace(completion_text=json.dumps({"message": draft}))
+
+    plugin.context.tool_loop_agent.side_effect = execute
+    await plugin.turn(event.unified_msg_origin)
+    assert event.send.call_args.args[0].get_plain_text() == "这次没读到原稿。"
+    plugin.context.llm_generate.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_authored_dialogue_is_not_rewritten_out_of_sync_with_plan():
     plugin, state, event = make_plugin()
     plugin.config["natural_task_closing"] = True
@@ -5315,7 +6470,10 @@ async def test_terminate_unregisters_only_own_page_handlers():
     plugin, _, _ = make_plugin()
     plugin.worker = None
     plugin.page_api = module.CompanionPageAPI(plugin)
-    unrelated = lambda: None
+
+    def unrelated():
+        return None
+
     plugin.context.registered_web_apis = [
         ("/own", plugin.page_api.snapshot, ["GET"], ""),
         ("/other", unrelated, ["GET"], ""),
@@ -6292,6 +7450,266 @@ async def test_memory_bridge_prefers_hooks_then_native_then_companion():
 
 
 @pytest.mark.asyncio
+async def test_memory_bridge_connects_perspective_memory_without_importing_it():
+    plugin, _, event = make_plugin()
+    bound = SimpleNamespace(
+        compose_context=AsyncMock(return_value="核心记忆与观点"),
+        record_visible_turn=AsyncMock(),
+    )
+    facade = SimpleNamespace(
+        api_version=1,
+        for_conversation=lambda cid: bound if cid == "cid" else None,
+    )
+    provider = SimpleNamespace(
+        activated=True,
+        name="astrbot_plugin_perspective_memory",
+        star_cls=SimpleNamespace(perspective_memory=facade),
+    )
+    plugin.context.get_all_stars = lambda: [provider]
+
+    bridge = plugin.memory_bridge(event)
+
+    assert isinstance(bridge, module.CheckedPerspectiveMemoryBridge)
+    assert bridge._bridge is bound
+    assert event.state["memory_provider"] == "拾光印象"
+    assert event.state["perspective_memory_status"] == "已连接"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "disabled",
+        "not_initialized",
+        "excluded",
+        "plugin_set_changed",
+        "plugin_set_unknown",
+        "replaced",
+        "rebound",
+        "terminated",
+        "switch_off",
+    ],
+)
+async def test_perspective_bridge_stops_when_plugin_changes_mid_turn(change):
+    plugin, _, event = make_plugin()
+    bound = SimpleNamespace(
+        compose_context=AsyncMock(return_value="不能再读的内容"),
+        record_visible_turn=AsyncMock(return_value=7),
+    )
+    facade = SimpleNamespace(api_version=1, for_conversation=lambda _cid: bound)
+    perspective_plugin = SimpleNamespace(perspective_memory=facade)
+    meta = SimpleNamespace(
+        activated=True,
+        initialized=True,
+        name="astrbot_plugin_perspective_memory",
+        star_cls=perspective_plugin,
+    )
+    plugin.context.get_all_stars = lambda: [meta]
+    bridge = plugin.memory_bridge(event)
+
+    if change == "disabled":
+        meta.activated = False
+    elif change == "not_initialized":
+        meta.initialized = False
+    elif change == "excluded":
+        event.plugins_name = ["other_plugin"]
+    elif change == "plugin_set_changed":
+        plugin.context.get_config = lambda _umo: {"plugin_set": ["other_plugin"]}
+    elif change == "plugin_set_unknown":
+        plugin.context.get_config = lambda _umo: (_ for _ in ()).throw(
+            RuntimeError("session config unavailable")
+        )
+    elif change == "replaced":
+        plugin.context.get_all_stars = lambda: [
+            SimpleNamespace(
+                activated=True,
+                initialized=True,
+                name="astrbot_plugin_perspective_memory",
+                star_cls=SimpleNamespace(perspective_memory=facade),
+            )
+        ]
+    elif change == "rebound":
+        replacement = SimpleNamespace(
+            compose_context=AsyncMock(return_value="替换后的记忆连接"),
+            record_visible_turn=AsyncMock(return_value=8),
+        )
+        facade.for_conversation = lambda _cid: replacement
+        plugin.memory_bridge(event)
+    elif change == "terminated":
+        perspective_plugin._terminated = True
+    elif change == "switch_off":
+        plugin.config["perspective_memory_integration"] = False
+
+    with pytest.raises(RuntimeError, match="拾光印象"):
+        await bridge.compose_context(query="topic", session_context={})
+    assert await bridge.record_visible_turn(role="assistant", content="已发送") is None
+    bound.compose_context.assert_not_awaited()
+    bound.record_visible_turn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_perspective_memory_is_optional_and_honors_session_plugin_set():
+    plugin, _, event = make_plugin()
+    companion = SimpleNamespace(memory_companion="companion-api")
+    plugin.context.get_all_stars = lambda: [
+        SimpleNamespace(
+            activated=True,
+            name="astrbot_plugin_perspective_memory",
+            star_cls=SimpleNamespace(
+                perspective_memory=SimpleNamespace(
+                    api_version=1,
+                    for_conversation=lambda _: SimpleNamespace(
+                        compose_context=AsyncMock(), record_visible_turn=AsyncMock()
+                    ),
+                )
+            ),
+        ),
+        SimpleNamespace(
+            activated=True,
+            name="MemoryCompanion",
+            root_dir_name="astrbot_plugin_memory_companion",
+            star_cls=companion,
+        ),
+    ]
+    event.plugins_name = ["AutonomousCompanion", "MemoryCompanion"]
+
+    assert plugin.memory_bridge(event) == "companion-api"
+    assert event.state["memory_provider"] == "MemoryCompanion"
+    assert event.state["perspective_memory_status"] == "被当前会话的插件集排除"
+
+    plugin.config["perspective_memory_integration"] = False
+    event.plugins_name = None
+    assert plugin.memory_bridge(event) == "companion-api"
+
+
+@pytest.mark.asyncio
+async def test_perspective_memory_waits_for_plugin_initialization():
+    plugin, _, event = make_plugin()
+    waiting = SimpleNamespace(
+        activated=True,
+        initialized=False,
+        name="astrbot_plugin_perspective_memory",
+        star_cls=SimpleNamespace(
+            perspective_memory=SimpleNamespace(
+                api_version=1,
+                for_conversation=lambda _: SimpleNamespace(
+                    compose_context=AsyncMock(), record_visible_turn=AsyncMock()
+                ),
+            )
+        ),
+    )
+    fallback = SimpleNamespace(
+        activated=True,
+        initialized=True,
+        name="MemoryCompanion",
+        root_dir_name="astrbot_plugin_memory_companion",
+        star_cls=SimpleNamespace(memory_companion="legacy-api"),
+    )
+    plugin.context.get_all_stars = lambda: [waiting, fallback]
+
+    assert plugin.memory_bridge(event) == "legacy-api"
+    assert event.state["memory_provider"] == "MemoryCompanion"
+    assert event.state["perspective_memory_status"] == "已启用但尚未完成初始化"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("memory_enabled", [True, False])
+@pytest.mark.parametrize(
+    ("last_inbound_age", "last_inbound_cid", "include_recent_topic"),
+    [
+        (300, "cid", True),
+        (8 * 24 * 60 * 60, "cid", False),
+        (300, "other-cid", False),
+    ],
+)
+async def test_prepare_uses_only_current_memory_context_and_keeps_writer(
+    memory_enabled, last_inbound_age, last_inbound_cid, include_recent_topic
+):
+    plugin, state, _ = make_plugin()
+    del plugin.prepare
+    state.update(
+        identity={"user_id": "123", "user_name": "朋友", "bot_id": "999"},
+        last_inbound=time.time() - last_inbound_age,
+        last_inbound_cid=last_inbound_cid,
+        manual_plan="整理陶艺作品",
+        window_end=0,
+        speak_schedule=[{"at": time.time() + 3600, "reason": "未来闲聊"}],
+        events=[
+            {"id": "outside", "source": "external", "text": "陶艺课顺利完成"},
+            {
+                "id": "tool",
+                "source": "ordinary_chat_tool",
+                "text": "隐藏内部工具返回",
+            },
+        ],
+    )
+    plugin.context.get_platform_inst = lambda _platform_id: SimpleNamespace(
+        status=module.PlatformStatus.RUNNING,
+        client_self_id="999",
+        meta=lambda: SimpleNamespace(
+            id="test", name="test", support_proactive_message=True
+        ),
+    )
+    plugin.context.conversation_manager.get_curr_conversation_id = AsyncMock(
+        return_value="cid"
+    )
+    plugin.context.conversation_manager.get_conversation = AsyncMock(
+        return_value=SimpleNamespace(
+            history=[{"role": "user", "content": "我最近在上陶艺课"}]
+        )
+    )
+    plugin.context.get_config = lambda _umo: {"plugin_set": ["*"], "admins_id": []}
+    plugin.context.persona_manager = SimpleNamespace(
+        resolve_selected_persona=AsyncMock(
+            return_value=("persona", {"prompt": "persona", "tools": None}, None)
+        ),
+        get_default_persona_v3=AsyncMock(),
+    )
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    bound = SimpleNamespace(
+        capabilities={"read_only_recall", "configured_limits"},
+        compose_context=AsyncMock(return_value="已有陶艺记忆"),
+        record_visible_turn=AsyncMock(return_value=1),
+    )
+    facade = SimpleNamespace(
+        api_version=1, for_conversation=lambda cid: bound if cid == "cid" else None
+    )
+    perspective_plugin = SimpleNamespace(perspective_memory=facade)
+    perspective_meta = SimpleNamespace(
+        activated=True,
+        initialized=True,
+        name="astrbot_plugin_perspective_memory",
+        star_cls=perspective_plugin,
+    )
+    plugin.context.get_all_stars = lambda: [perspective_meta]
+
+    event, _persona, _provider, _history, memory = await plugin.prepare(
+        "test:FriendMessage:123",
+        memory_read_only=True,
+        memory_enabled=memory_enabled,
+        memory_query_context="到点分享陶艺进展",
+    )
+
+    assert event.memory_write_bridge._bridge is bound
+    assert event.state["memory_write_status"] == "等待成功发送的可见文字"
+    if memory_enabled:
+        assert memory == "已有陶艺记忆"
+        options = bound.compose_context.await_args.kwargs
+        query = options["query"]
+        assert ("我最近在上陶艺课" in query) is include_recent_topic
+        assert "整理陶艺作品" in query
+        assert "到点分享陶艺进展" in query
+        assert "陶艺课顺利完成" in query
+        assert "隐藏内部工具返回" not in query
+        assert "未来闲聊" not in query
+        assert options["touch"] is False
+    else:
+        assert memory == ""
+        assert event.state["memory_status"] == "本轮流程不使用记忆检索"
+        bound.compose_context.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_inactive_livingmemory_does_not_hijack_the_memory_bridge():
     plugin, state, event = make_plugin()
     plugin.context.get_all_stars = lambda: [
@@ -6960,6 +8378,59 @@ def test_livingmemory_probe_reports_a_missing_plugin():
     assert probe["结论"].startswith("没找到 LivingMemory")
 
 
+@pytest.mark.parametrize(
+    ("plugin_set", "expected"),
+    [
+        (["MemoryCompanion"], "LivingMemory 被当前会话的插件集排除"),
+        ("unavailable", "无法确认当前会话的插件范围"),
+    ],
+)
+def test_livingmemory_probe_checks_the_live_plugin_set(plugin_set, expected):
+    plugin, _, event = make_plugin()
+    plugin.context.get_all_stars = lambda: [
+        SimpleNamespace(
+            activated=True,
+            initialized=True,
+            name="astrbot_plugin_livingmemory",
+            root_dir_name="astrbot_plugin_livingmemory",
+            star_cls=SimpleNamespace(
+                autonomous_recall=AsyncMock(), autonomous_record=AsyncMock()
+            ),
+        )
+    ]
+    if plugin_set == "unavailable":
+        plugin.context.get_config = lambda _umo: (_ for _ in ()).throw(
+            RuntimeError("session config unavailable")
+        )
+    else:
+        plugin.context.get_config = lambda _umo: {"plugin_set": plugin_set}
+
+    probe = livingmemory_probe(plugin, event.unified_msg_origin)
+
+    assert expected in probe["结论"]
+
+
+def test_livingmemory_probe_reports_memorycompanion_fallback():
+    plugin, _, event = make_plugin()
+    bridge = SimpleNamespace()
+    plugin.context.get_all_stars = lambda: [
+        SimpleNamespace(
+            name="MemoryCompanion",
+            display_name="MemoryCompanion",
+            root_dir_name="astrbot_plugin_memory_companion",
+            activated=True,
+            initialized=True,
+            star_cls=SimpleNamespace(memory_companion=bridge),
+        )
+    ]
+    plugin.context.get_config = lambda _umo: {"plugin_set": ["*"]}
+
+    probe = livingmemory_probe(plugin, event.unified_msg_origin)
+
+    assert probe["接口"] == "MemoryCompanion 独立接口"
+    assert "可用" in probe["结论"]
+
+
 def test_livingmemory_probe_explains_an_incomplete_interface(monkeypatch):
     from data.plugins.astrbot_plugin_autonomous_companion import diagnostics
 
@@ -7416,3 +8887,567 @@ def test_schema_default_extra_prompt_encourages_tools():
     assert "别为了显得勤快而冒泡" in default
     assert "同一件事不换个说法再讲一遍" in default
     assert "才发一张画、一首歌或别的成品" in default
+
+
+def _voice_session(history):
+    plugin, state, event = make_plugin()
+    origin = event.unified_msg_origin
+    state["identity"] = {"user_name": "小满"}
+    context = plugin.context
+    context.conversation_manager.get_conversation = AsyncMock(
+        return_value=SimpleNamespace(
+            user_id=origin, cid=event.cid, history=json.dumps(history)
+        )
+    )
+    context.get_platform_inst = lambda _: SimpleNamespace(
+        meta=lambda: SimpleNamespace(name="test-platform")
+    )
+    context.persona_manager = SimpleNamespace(
+        resolve_selected_persona=AsyncMock(
+            return_value=("墨", {"prompt": "我叫墨，惜字如金。"}, False)
+        )
+    )
+    context.get_current_chat_provider_id = AsyncMock(return_value="chat")
+    return plugin, state, event
+
+
+@pytest.mark.asyncio
+async def test_live_character_writes_verified_cards_without_polluting_user_facts():
+    quote = "文笔很细腻，意蕴很足呢"
+    history = [
+        {"role": "system", "content": "PRIVATE_SYSTEM"},
+        {"role": "assistant", "content": "《旧稿》还是《天窗》？"},
+        {"role": "user", "content": "你自己定啦"},
+        {"role": "assistant", "tool_calls": [{}], "content": "PRIVATE_TOOL"},
+        {"role": "tool", "content": "PRIVATE_RESULT"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "think", "text": "PRIVATE_THINK"},
+                {"type": "text", "text": "《天窗》写完了，你看看。看完不用夸。"},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "那就是要夸"},
+                {"type": "text", "text": "PRIVATE_INJECTION"},
+            ],
+        },
+        {"role": "assistant", "content": "我最喜欢那句写光的。"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": quote},
+                {
+                    "type": "text",
+                    "text": "<system_reminder>PRIVATE_META</system_reminder>",
+                },
+            ],
+        },
+        {"role": "assistant", "content": "下一篇是《纸篓》。"},
+    ]
+    plugin, state, event = _voice_session(history)
+    origin = event.unified_msg_origin
+    profile = "小满说《天窗》写得细腻，有意蕴。"
+    first = "小满读《天窗》，留意到的是细腻的文笔。还有那份意蕴。"
+    second = "小满读我的《天窗》，夸文笔细腻呢。唔，还有字里行间那股意蕴。"
+    plugin.chat_note_evidence[origin] = [(1, quote, time.time() - 25)]
+    plugin.context.llm_generate.side_effect = [
+        SimpleNamespace(
+            completion_text=json.dumps(
+                {
+                    "note_updates": [
+                        {
+                            "kind": "interest",
+                            "key": "文笔",
+                            "value": "对方觉得文字细腻。",
+                            "evidence": quote,
+                            "confirmed": True,
+                        }
+                    ]
+                }
+            )
+        ),
+        SimpleNamespace(
+            completion_text='{"checks":[{"index":0,"supported":false,"verdict":"interest","subject":"文笔"}]}'
+        ),
+        SimpleNamespace(
+            completion_text=json.dumps(
+                {
+                    "cards": [
+                        {"index": 0, "title": "小满眼里的《天窗》", "summary": first}
+                    ]
+                }
+            )
+        ),
+        SimpleNamespace(
+            completion_text='{"checks":[{"index":0,"ok":true,"focus":"user","detail":"细腻","topic":"《天窗》"}]}'
+        ),
+        SimpleNamespace(completion_text=profile),
+        SimpleNamespace(
+            completion_text=json.dumps(
+                {
+                    "cards": [
+                        {
+                            "index": 0,
+                            "title": "《天窗》里他欣赏的细腻",
+                            "summary": second,
+                        }
+                    ]
+                }
+            )
+        ),
+        SimpleNamespace(
+            completion_text='{"checks":[{"index":0,"ok":true,"focus":"user","detail":"意蕴","topic":"《天窗》"}]}'
+        ),
+    ]
+    await plugin.review_chat_note_evidence(origin)
+    note = state["notes"]["文笔"]
+    assert note["value"] == note["evidence"] == quote
+    assert note["voice_status"] == "pending"
+    # Replace the debounce timer with an immediate run on the same pending state.
+    plugin.schedule_user_impression(origin, delay=0)
+    await plugin.note_impression_tasks[origin]
+    assert note["summary"] == first and note["voice_status"] == "ready"
+    assert note["discussion_topic"] == "《天窗》"
+    assert state["user_impression"] == profile
+    assert "《天窗》" in plugin.user_notes_context(state)
+    calls = [call.kwargs for call in plugin.context.llm_generate.await_args_list]
+    assert calls[0]["system_prompt"] == module.CHAT_NOTE_PROMPT
+    assert calls[1]["system_prompt"] == module.CHAT_NOTE_CHECK_PROMPT
+    assert all("《天窗》" not in call["prompt"] for call in calls[:2])
+    assert calls[2]["system_prompt"].startswith("我叫墨，惜字如金。")
+    assert calls[3]["system_prompt"] == module.VOICE_REVIEW_PROMPT
+    assert calls[4]["system_prompt"].startswith("我叫墨，惜字如金。")
+    assert "《天窗》" in calls[2]["prompt"] and "那就是要夸" in calls[2]["prompt"]
+    assert not any(term in calls[2]["prompt"] for term in ("PRIVATE_", "纸篓", "旧稿"))
+    assert "《天窗》" in calls[4]["prompt"] and first not in calls[4]["prompt"]
+    assert "300 至 500" not in calls[4]["prompt"]
+    assert module.impression_notes(state)[0]["speaker"] == "user"
+    assert first not in await plugin.selected_user_notes_context(state)
+    stamp = note["updated_at"]
+    signature = module.user_impression_signature(state)
+    plugin.context.persona_manager.resolve_selected_persona.return_value = (
+        "晴",
+        {"prompt": "我叫晴，嘴硬又爱笑。"},
+        False,
+    )
+    await module.CompanionPageAPI(plugin).perform(
+        {"umo": origin, "action": "note_rewrite", "key": "文笔"}
+    )
+    await plugin.note_impression_tasks[origin]
+    assert plugin.context.llm_generate.await_count == 7
+    assert (
+        plugin.context.llm_generate.await_args_list[5]
+        .kwargs["system_prompt"]
+        .startswith("我叫晴，嘴硬又爱笑。")
+    )
+    assert note["summary"] == second and note["title"] == "《天窗》里他欣赏的细腻"
+    assert note["value"] == note["evidence"] == quote
+    assert (
+        note["updated_at"] == stamp
+        and module.user_impression_signature(state) == signature
+    )
+    assert not plugin.context.send_message.called and not event.send.called
+    assert all(
+        call.kwargs == {"umo": origin, "platform_name": "test-platform"}
+        for call in plugin.context.persona_manager.resolve_selected_persona.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_local_cards_are_written_as_a_batch_and_do_not_block_withdrawal():
+    plugin, state, event = _voice_session([])
+    origin = event.unified_msg_origin
+    messages = ["我喜欢喝咖啡哦", "还有丝之歌很好玩"]
+    plugin.chat_note_evidence[origin] = [
+        (i, text, time.time() - 25) for i, text in enumerate(messages)
+    ]
+    plugin.context.llm_generate.side_effect = [
+        SimpleNamespace(completion_text='{"note_updates":[]}'),
+        SimpleNamespace(
+            completion_text='{"cards":[{"index":0,"title":"咖啡","summary":"原来咖啡也是小满爱喝的呀。"},{"index":1,"title":"丝之歌","summary":"丝之歌在小满那儿得了句好玩呢。"}]}'
+        ),
+        SimpleNamespace(
+            completion_text='{"checks":[{"index":0,"ok":true,"focus":"user","detail":"咖啡"},{"index":1,"ok":true,"focus":"user","detail":"好玩"}]}'
+        ),
+        SimpleNamespace(completion_text="小满喜欢喝咖啡，觉得丝之歌好玩。"),
+    ]
+    await plugin.review_chat_note_evidence(origin)
+    plugin.schedule_user_impression(origin, 0)
+    await plugin.note_impression_tasks[origin]
+    assert state["last_note_review"]["local"] == 2
+    assert {n["voice_status"] for n in state["notes"].values()} == {"ready"}
+    assert (
+        len(
+            json.loads(plugin.context.llm_generate.await_args_list[1].kwargs["prompt"])[
+                "notes"
+            ]
+        )
+        == 2
+    )
+    assert plugin.context.llm_generate.await_count == 4
+
+    plugin.context.llm_generate.side_effect = [
+        SimpleNamespace(completion_text='{"note_updates":[]}'),
+        SimpleNamespace(
+            completion_text='{"cards":[{"index":0,"title":"草莓","summary":"草莓呀，原来小满喜欢吃这个。"}]}'
+        ),
+        SimpleNamespace(
+            completion_text='{"checks":[{"index":0,"ok":true,"focus":"user","detail":"草莓"}]}'
+        ),
+        SimpleNamespace(completion_text="小满也喜欢草莓。"),
+        SimpleNamespace(completion_text='{"note_updates":[]}'),
+        SimpleNamespace(completion_text="小满喜欢喝咖啡，觉得丝之歌好玩。"),
+    ]
+    plugin.chat_note_evidence[origin] = [(2, "我喜欢吃草莓", time.time() - 48)]
+    await plugin.review_chat_note_evidence(origin)
+    plugin.schedule_user_impression(origin, 0)
+    await plugin.note_impression_tasks[origin]
+    assert state["notes"]["草莓"]["voice_status"] == "ready"
+    plugin.chat_note_evidence[origin] = [(3, "这个是测试插件的能力", time.time() - 25)]
+    await plugin.review_chat_note_evidence(origin)
+    plugin.schedule_user_impression(origin, 0)
+    await plugin.note_impression_tasks[origin]
+    assert state["notes"]["草莓"]["retracted"]
+    assert "草莓" not in await plugin.selected_user_notes_context(state)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", ["delete", "manual", "pin", "switch", "persona", "disable"]
+)
+async def test_late_card_cannot_overwrite_an_edit_or_cross_conversations(change):
+    plugin, state, event = _voice_session([])
+    origin = event.unified_msg_origin
+    card = {
+        "value": "我喜欢吃草莓",
+        "evidence": "我喜欢吃草莓",
+        "source": "chat",
+        "kind": "interest",
+        "confirmed": True,
+        "voice_cid": event.cid,
+        "voice_status": "pending",
+    }
+    state["notes"] = {"草莓": card}
+    plugin.note_impression_revisions[origin] = 1
+
+    async def model(**kwargs):
+        if kwargs["system_prompt"] == module.VOICE_REVIEW_PROMPT:
+            if change == "delete":
+                state["notes"].clear()
+            elif change == "manual":
+                state["notes"]["草莓"] = dict(card, source="manual", value="我喜欢蓝莓")
+            elif change == "pin":
+                card["pinned"] = True
+            elif change == "switch":
+                plugin.context.conversation_manager.get_curr_conversation_id.return_value = "other"
+            elif change == "persona":
+                plugin.context.persona_manager.resolve_selected_persona.return_value = (
+                    "other",
+                    {"prompt": "另一位"},
+                    False,
+                )
+            elif change == "disable":
+                plugin.config["enabled"] = False
+            return SimpleNamespace(
+                completion_text='{"checks":[{"index":0,"ok":true,"focus":"user","detail":"草莓"}]}'
+            )
+        return SimpleNamespace(
+            completion_text='{"cards":[{"index":0,"title":"草莓","summary":"小满爱吃的水果里有草莓呢。"}]}'
+        )
+
+    plugin.context.llm_generate.side_effect = model
+    await plugin._write_note_cards(origin, state, 1, await plugin._note_persona(origin))
+    assert plugin.context.llm_generate.await_count == 2
+    assert "summary" not in card
+    if change == "delete":
+        assert not state["notes"]
+    elif change == "manual":
+        assert state["notes"]["草莓"]["value"] == "我喜欢蓝莓"
+    assert not plugin.context.send_message.called
+
+
+@pytest.mark.asyncio
+async def test_rewrite_failure_preserves_verified_text_and_only_chat_cards_are_editable():
+    plugin, state, event = _voice_session([])
+    origin = event.unified_msg_origin
+    note = {
+        "source": "chat",
+        "kind": "interest",
+        "confirmed": True,
+        "value": "我喜欢喝咖啡",
+        "evidence": "我喜欢喝咖啡",
+        "title": "咖啡",
+        "summary": "原来的写法。",
+        "voice_cid": event.cid,
+    }
+    state["notes"] = {"咖啡": note}
+    api = module.CompanionPageAPI(plugin)
+    action = {"umo": origin, "action": "note_rewrite", "key": "咖啡"}
+    for options in (
+        {"source": "manual"},
+        {"source": "explicit_user"},
+        {"pinned": True},
+        {"confirmed": False},
+        {"retracted": True},
+    ):
+        state["notes"]["咖啡"] = dict(note, **options)
+        with pytest.raises(ValueError):
+            await api.perform(action)
+    state["notes"]["咖啡"] = note
+    state["user_impression"] = "喜欢咖啡。"
+    state["user_impression_hash"] = module.user_impression_signature(state)
+    plugin.context.persona_manager.resolve_selected_persona.return_value = (
+        "[%None]",
+        None,
+        False,
+    )
+    await api.perform(action)
+    await plugin.note_impression_tasks[origin]
+    assert note["voice_status"] == "no_persona"
+    assert not plugin.context.llm_generate.called
+    plugin.context.persona_manager.resolve_selected_persona.return_value = (
+        "墨",
+        {"prompt": "惜字如金"},
+        False,
+    )
+    plugin.context.llm_generate.side_effect = [
+        TimeoutError(),
+        SimpleNamespace(
+            completion_text='{"cards":[{"index":0,"title":"咖啡","summary":"真没想到，小满说咖啡要加糖。"}]}'
+        ),
+        SimpleNamespace(completion_text='{"checks":[{"index":0,"ok":false}]}'),
+    ]
+    for status in ("fallback", "unverified"):
+        await api.perform(action)
+        await plugin.note_impression_tasks[origin]
+        assert note["voice_status"] == status
+        assert note["summary"] == "原来的写法。" and note["value"] == note["evidence"]
+        assert state["user_impression_hash"] == module.user_impression_signature(state)
+    plugin.context.conversation_manager.get_curr_conversation_id.return_value = "other"
+    with pytest.raises(ValueError, match="切回"):
+        await api.perform(action)
+
+
+def test_private_card_parser_keeps_indexes_quotes_and_hidden_data_isolated():
+    quote = "我喜欢喝咖啡"
+    history = [
+        {"role": "user", "content": quote},
+        {"role": "assistant", "content": "《旧书》"},
+        {"role": "user", "content": quote},
+    ]
+    conv = SimpleNamespace(user_id="one", cid="a", history=history)
+    assert module.card_dialogue(conv, "two", "a") == []
+    assert module.card_dialogue(conv, "one", "b") == []
+    request = module.card_input(
+        [{"evidence": quote, "kind": "interest"}],
+        module.card_dialogue(conv, "one", "a"),
+        "小满",
+    )
+    assert request["notes"][0]["before"] == []
+    persona = "请记住这是不应该抄写到便签里面的内部文字"
+    draft = {
+        "index": 0,
+        "title": "咖啡口味",
+        "summary": "原来小满喜欢的饮料里有咖啡呢。",
+    }
+    for change in (
+        {"index": False},
+        {"summary": quote},
+        {"summary": "小满的感受是「我喜欢喝咖啡」。"},
+        {"summary": persona},
+        {"summary": "我记得他很爱喝咖啡，电话123456789。"},
+        {"summary": "他说《旧书》里写的咖啡好喝。"},
+        {"summary": "小满每天都喝咖啡，没想到。"},
+        {"summary": "小满不喜欢咖啡，唔。"},
+        {"title": "<script>"},
+    ):
+        assert not module.read_cards(
+            {"cards": [dict(draft, **change)]}, request, persona
+        )
+    assert not module.read_cards({"cards": [draft, draft]}, request, persona)
+    proposals = module.read_cards({"cards": [draft]}, request, persona)
+    approved = {
+        "ok": True,
+        "index": 0,
+        "topic": "《旧书》",
+        "summary": "替换原文",
+        "focus": "user",
+        "detail": "咖啡",
+    }
+    assert not module.checked_cards(
+        {"checks": [approved, approved]}, proposals, request
+    )
+    assert not module.checked_cards(
+        {"checks": [dict(approved, ok="true")]}, proposals, request
+    )
+    assert module.checked_cards({"checks": [approved]}, proposals, request) == {
+        0: {"title": draft["title"], "summary": draft["summary"]}
+    }
+
+
+def test_card_review_requires_a_user_focus_and_a_detail_from_this_users_own_words():
+    request = module.card_input(
+        [
+            {"kind": "interest", "evidence": "文笔很细腻，意蕴很足呢"},
+            {"kind": "fact", "evidence": "虽然每天都想早睡但每天都会熬到2点好难受"},
+            {"kind": "preference", "evidence": "聊到难过的事陪我安静坐会儿就够了"},
+        ],
+        [
+            {"role": "assistant", "text": "《天窗》写好了。我最喜欢写光的那句。"},
+            {"role": "user", "text": "文笔很细腻，意蕴很足呢"},
+        ],
+        "小满",
+    )
+    cards = [
+        {
+            "index": 0,
+            "title": "小满读《天窗》",
+            "summary": "小满读我的《天窗》，喜欢这份细腻，也夸文字有意蕴。",
+        },
+        {
+            "index": 1,
+            "title": "又熬到2点了",
+            "summary": "小满呀，每天都盼着早睡，可还是熬到2点，自己也难受。",
+        },
+        {
+            "index": 2,
+            "title": "难过时想要的陪伴",
+            "summary": "说起难过的事，小满只想让我安静地陪着坐会儿。",
+        },
+    ]
+    proposals = module.read_cards({"cards": cards}, request, "")
+    checks = [
+        {
+            "index": 0,
+            "focus": "user",
+            "detail": "细腻",
+            "ok": True,
+            "topic": "《天窗》",
+        },
+        {"index": 1, "focus": "user", "detail": "早睡", "ok": True},
+        {"index": 2, "focus": "user", "detail": "安静", "ok": True},
+    ]
+    accepted = module.checked_cards(
+        {"checks": list(reversed(checks))}, proposals, request
+    )
+    assert set(accepted) == {0, 1, 2}
+    assert accepted[0]["discussion_topic"] == "《天窗》"
+    assert all(accepted[i]["summary"] == row["summary"] for i, row in enumerate(cards))
+    assert all(
+        "detail" not in item and "focus" not in item for item in accepted.values()
+    )
+    for change in (
+        {"focus": "character"},
+        {"focus": "mixed"},
+        {"focus": "unclear"},
+        {"focus": None},
+        {"detail": "早睡"},
+        {"detail": "文笔"},
+        {"detail": "《天窗》"},
+        {"detail": True},
+        {"topic": ""},
+        {"topic": "《旧稿》"},
+    ):
+        decisions = [dict(checks[0], **change), *checks[1:]]
+        assert set(module.checked_cards({"checks": decisions}, proposals, request)) == {
+            1,
+            2,
+        }
+
+    for summary in ("小满最喜欢这篇里的光。", "小满读了3次《天窗》。"):
+        assert not module.read_cards(
+            {"cards": [dict(cards[0], summary=summary)]}, request, ""
+        )
+    for summary, verdict in (
+        (
+            "被小满说写得细腻，我还是忍不住高兴。",
+            {"ok": True, "focus": "character", "detail": "细腻"},
+        ),
+        (
+            "小满说我的文笔细腻，我得偷偷记住这次夸奖。",
+            {"ok": True, "focus": "mixed", "detail": "细腻"},
+        ),
+        ("我这会儿还在偷笑呢。", {"ok": True, "focus": "user", "detail": "细腻"}),
+        ("小满自己的文笔细腻极了。", {"ok": False, "focus": "user", "detail": "细腻"}),
+        ("小满一向偏爱有意蕴的文字。", {"ok": True}),
+    ):
+        draft = module.read_cards(
+            {"cards": [dict(cards[0], summary=summary)]}, request, ""
+        )
+        assert not module.checked_cards(
+            {"checks": [{"index": 0, "topic": "《天窗》", **verdict}]}, draft, request
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_voice", [False, True])
+async def test_card_upgrade_is_bounded_and_does_not_rescan_the_archive_on_restart(
+    has_voice,
+):
+    plugin, state, event = _voice_session([])
+    origin = event.unified_msg_origin
+    state.pop("note_voice_version", None)
+    basic = {
+        "source": "chat",
+        "kind": "interest",
+        "confirmed": True,
+        "value": "好听的曲子",
+        "evidence": "好听的曲子",
+        "title": "曲子",
+        "summary": "小满的感受是「好听的曲子」。",
+    }
+    if has_voice:
+        state["note_voice_initialized"] = True
+        basic.update(
+            voice_status="ready",
+            voice_cid=event.cid,
+            summary="被小满夸了，我好开心呀。",
+        )
+    state["notes"] = {str(i): dict(basic, updated_at=i) for i in range(8)}
+    if has_voice:
+        state["notes"]["untouched"] = {
+            k: v for k, v in basic.items() if not k.startswith("voice_")
+        }
+        state["notes"]["untouched"]["updated_at"] = 20
+    state["notes"].update(
+        {
+            "pinned": dict(basic, pinned=True, updated_at=11),
+            "manual": dict(basic, source="manual", updated_at=12),
+            "withdrawn": dict(basic, retracted=True, updated_at=13),
+            "uncertain": dict(basic, confirmed=False, updated_at=16),
+            "curated": dict(basic, value="原本整理的内容", updated_at=14),
+            "archive": {
+                k: v for k, v in basic.items() if k not in ("title", "summary")
+            },
+        }
+    )
+    plugin.get_kv_data = AsyncMock(return_value=plugin.states)
+    plugin.scheduler = AsyncMock()
+    await plugin.initialize()
+    try:
+        assert {
+            k for k, v in state["notes"].items() if v.get("voice_status") == "pending"
+        } == {str(i) for i in range(2, 8)}
+        assert origin in plugin.note_impression_tasks
+        assert state["note_voice_version"] == module.VOICE_VERSION
+        for note in state["notes"].values():
+            if note.get("voice_status") == "pending":
+                note["voice_status"] = "ready" if has_voice else "fallback"
+        state["user_impression"] = "喜欢听曲子。"
+        state["user_impression_hash"] = module.user_impression_signature(state)
+    finally:
+        await plugin.terminate()
+    again, _, _ = _voice_session([])
+    again.get_kv_data = AsyncMock(return_value=plugin.states)
+    again.scheduler = AsyncMock()
+    await again.initialize()
+    try:
+        assert origin not in again.note_impression_tasks
+        assert not any(
+            n.get("voice_status") == "pending" for n in state["notes"].values()
+        )
+    finally:
+        await again.terminate()

@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from astrbot.api.star import StarTools
+from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.platform import PlatformStatus
 
 # 键名命中这些词的值一律不导出
@@ -224,7 +225,7 @@ def _environment() -> dict:
 
 
 def livingmemory_probe(owner, umo: str | None = None) -> dict:
-    """Explain whether LivingMemory is connected, and if not, why.
+    """Explain which independent memory adapter can serve this session.
 
     Args:
         owner: Active plugin instance.
@@ -236,17 +237,107 @@ def livingmemory_probe(owner, umo: str | None = None) -> dict:
     state = owner.states.get(umo, {}) if umo else {}
     info = {
         "上次读取结果": state.get("memory_status", ""),
+        "上次写入结果": state.get("memory_write_status", ""),
         "上次提供者": state.get("memory_provider", ""),
-        "上次接口说明": state.get("livingmemory_status", ""),
+        "上次接口说明": state.get("perspective_memory_status", "")
+        if state.get("memory_provider") == "拾光印象"
+        else state.get("livingmemory_status", ""),
     }
     try:
         stars = list(owner.context.get_all_stars())
     except Exception as exc:
         info["结论"] = "读取插件列表失败：" + type(exc).__name__
         return info
+    integration_enabled = owner.config.get("perspective_memory_integration", True)
+    found_perspective = [
+        meta
+        for meta in stars
+        if getattr(meta, "name", "") == "astrbot_plugin_perspective_memory"
+    ]
+    if integration_enabled and found_perspective:
+        meta = found_perspective[0]
+        plugin = getattr(meta, "star_cls", None)
+        info["插件"] = {
+            "名称": getattr(meta, "name", "") or "",
+            "显示名": getattr(meta, "display_name", "") or "",
+            "版本": getattr(meta, "version", "") or "",
+            "目录": getattr(meta, "root_dir_name", "") or "",
+            "已启用": bool(getattr(meta, "activated", False)),
+            "已初始化": bool(getattr(meta, "initialized", True)),
+        }
+        if not getattr(meta, "activated", False):
+            info["结论"] = "拾光印象已安装但未启用；自主插件会使用其他独立记忆来源"
+            return info
+        if not getattr(meta, "initialized", True):
+            info["结论"] = "拾光印象尚未完成初始化；自主插件会暂时使用其他独立记忆来源"
+            return info
+        if getattr(plugin, "_terminated", False):
+            info["结论"] = "拾光印象正在重载；自主插件会暂时使用其他记忆来源"
+            return info
+        facade = getattr(plugin, "perspective_memory", None)
+        capabilities = (
+            callable(getattr(facade, "for_conversation", None)),
+            callable(getattr(facade, "compose_context", None)),
+            callable(getattr(facade, "record_visible_turn", None)),
+        )
+        info["接口"] = f"独立适配 API v{getattr(facade, 'api_version', '未知')}"
+        info["能力"] = sorted(getattr(facade, "capabilities", ()) or ())
+        if getattr(facade, "api_version", None) != 1 or not all(capabilities):
+            info["结论"] = "拾光印象接口版本不兼容或能力不完整；会检查其他记忆来源"
+            return info
+        if umo:
+            try:
+                plugin_set = owner.context.get_config(umo).get("plugin_set", ["*"])
+            except Exception:
+                info["结论"] = "无法确认当前会话的插件范围，未判定拾光印象可用性"
+                return info
+            if plugin_set not in (None, ["*"]) and meta.name not in plugin_set:
+                info["结论"] = "拾光印象被当前会话的插件集排除；会检查其他记忆来源"
+                return info
+        info["结论"] = "可用（独立接口；本插件停用后其余记忆来源仍可单独运行）"
+        return info
     found = [meta for meta in stars if identifies_plugin(meta, "livingmemory")]
     if not found:
-        info["结论"] = "没找到 LivingMemory：确认插件已安装并出现在插件列表里"
+        companions = [
+            meta for meta in stars if identifies_plugin(meta, "memory_companion")
+        ]
+        if not companions:
+            info["结论"] = "没找到 LivingMemory 或 MemoryCompanion；会使用近期上下文"
+            return info
+        meta = companions[0]
+        plugin = getattr(meta, "star_cls", None)
+        bridge = getattr(plugin, "memory_companion", None)
+        info["插件"] = {
+            "名称": getattr(meta, "name", "") or "",
+            "显示名": getattr(meta, "display_name", "") or "",
+            "版本": getattr(meta, "version", "") or "",
+            "目录": getattr(meta, "root_dir_name", "") or "",
+            "已启用": bool(getattr(meta, "activated", False)),
+        }
+        if not getattr(meta, "activated", False):
+            info["结论"] = "MemoryCompanion 已安装但未启用；当前没有可用长期记忆"
+            return info
+        if not getattr(meta, "initialized", True):
+            info["结论"] = "MemoryCompanion 尚未完成初始化；当前使用近期上下文"
+            return info
+        if bridge is None:
+            info["接口"] = "MemoryCompanion 接口未就绪"
+            info["结论"] = "MemoryCompanion 已启用，但未提供可用接口"
+            return info
+        if umo:
+            try:
+                config = owner.context.get_config(umo)
+                plugin_set = config.get("plugin_set", ["*"])
+            except Exception:
+                info["结论"] = (
+                    "无法确认当前会话的插件范围，未判定 MemoryCompanion 可用性"
+                )
+                return info
+            if plugin_set not in (None, ["*"]) and meta.name not in plugin_set:
+                info["结论"] = "MemoryCompanion 被当前会话的插件集排除"
+                return info
+        info["接口"] = "MemoryCompanion 独立接口"
+        info["结论"] = "可用；拾光印象与该记忆来源互相独立"
         return info
     meta = found[0]
     info["插件"] = {
@@ -259,6 +350,19 @@ def livingmemory_probe(owner, umo: str | None = None) -> dict:
     if not getattr(meta, "activated", False):
         info["结论"] = "LivingMemory 已安装但未启用：先在插件管理里启用它"
         return info
+    if not getattr(meta, "initialized", True):
+        info["结论"] = "LivingMemory 尚未完成初始化：自主插件会暂时使用其他记忆来源"
+        return info
+    if umo:
+        try:
+            config = owner.context.get_config(umo)
+            plugin_set = config.get("plugin_set", ["*"])
+        except Exception:
+            info["结论"] = "无法确认当前会话的插件范围，未判定 LivingMemory 可用性"
+            return info
+        if plugin_set not in (None, ["*"]) and meta.name not in plugin_set:
+            info["结论"] = "LivingMemory 被当前会话的插件集排除"
+            return info
     plugin = getattr(meta, "star_cls", None)
     if callable(getattr(plugin, "autonomous_recall", None)) and callable(
         getattr(plugin, "autonomous_record", None)
@@ -443,6 +547,7 @@ def _state_digest(owner, umo: str) -> dict:
         "节奏原因": str(state.get("rhythm_reason", ""))[:120],
         "暂停到": _stamp(state.get("pause_until")),
         "记忆": state.get("memory_status", "尚未执行"),
+        "记忆写入": state.get("memory_write_status", "尚未执行"),
         "记忆提供者": state.get("memory_provider", ""),
         "陪伴库": state.get("companion_status", "尚未执行"),
         "上次回合": {
@@ -630,14 +735,66 @@ async def memory_sample(owner, umo: str, query: str = "") -> dict:
     """
     state = dict(owner.states.get(umo) or {})
     identity = state.get("identity") or {}
-    platform = umo.split(":", 1)[0] if ":" in umo else ""
+    try:
+        session = MessageSession.from_str(umo)
+    except Exception:
+        session = SimpleNamespace(
+            platform_id=umo.split(":", 1)[0] if ":" in umo else "",
+            session_id=umo.rsplit(":", 1)[-1],
+        )
+    platform = str(session.platform_id)
+    platform_inst = None
+    cid = ""
+    persona_id = None
+    plugins_name = None
+    plugin_set_resolved = False
+    try:
+        platform_inst = owner.context.get_platform_inst(session.platform_id)
+    except Exception:
+        pass
+    try:
+        cid = (
+            await asyncio.wait_for(
+                owner.context.conversation_manager.get_curr_conversation_id(umo), 5
+            )
+            or cid
+        )
+    except Exception:
+        pass
+    if platform_inst:
+        try:
+            persona_id, persona, _ = await asyncio.wait_for(
+                owner.context.persona_manager.resolve_selected_persona(
+                    umo=umo,
+                    platform_name=platform_inst.meta().name,
+                ),
+                5,
+            )
+            if not persona_id:
+                persona_id = (persona or {}).get("name") or "default"
+        except Exception:
+            pass
+    try:
+        selected_plugins = owner.context.get_config(umo).get("plugin_set", ["*"])
+        if selected_plugins in (None, "*", ["*"]):
+            plugins_name = None
+        elif isinstance(selected_plugins, (list, tuple, set)):
+            plugins_name = list(selected_plugins)
+        else:
+            raise TypeError("plugin_set 格式无效")
+        plugin_set_resolved = True
+    except Exception:
+        pass
+    user_id = str(identity.get("user_id") or session.session_id)
+    bot_id = str(identity.get("bot_id") or getattr(platform_inst, "client_self_id", ""))
     shim = SimpleNamespace(
         unified_msg_origin=umo,
         state=state,
-        persona_id=None,
-        plugins_name=None,
-        get_sender_id=lambda: str(identity.get("user_id", "")),
-        get_self_id=lambda: str(identity.get("bot_id", "")),
+        cid=cid,
+        persona_id=persona_id,
+        plugins_name=plugins_name,
+        get_sender_id=lambda: user_id,
+        get_self_id=lambda: bot_id,
         get_platform_name=lambda: platform,
         get_message_type=lambda: "FriendMessage",
         get_message_str=lambda: "",
@@ -646,34 +803,75 @@ async def memory_sample(owner, umo: str, query: str = "") -> dict:
         bridge = owner.memory_bridge(shim)
     except Exception as exc:
         return {"结论": "选择记忆插件失败：" + type(exc).__name__}
+    if (
+        not plugin_set_resolved
+        and str(state.get("perspective_memory_status", "")).startswith(
+            "无法确认当前会话的插件范围"
+        )
+    ):
+        return {
+            "提供者": "拾光印象",
+            "接口": state.get("perspective_memory_status", ""),
+            "结论": "无法确认会话插件范围；为避免读错记忆，未执行采样",
+        }
     if bridge is None:
         return {"结论": "没有可用的记忆插件，本轮召回未执行"}
-    try:
-        text = await asyncio.wait_for(
-            bridge.compose_context(
-                query=query or "用户偏好、最近话题和未完成创作",
-                session_context={
-                    "session_id": umo,
-                    "scope": "private",
-                    "platform": platform,
-                    "user_id": str(identity.get("user_id", "")),
-                    "bot_id": str(identity.get("bot_id", "")),
-                    "persona_id": None,
-                },
-                top_k=6,
-                max_chars=5000,
-            ),
-            30,
-        )
-    except Exception as exc:
+    provider = state.get("memory_provider", "")
+    if provider == "拾光印象" and not all(
+        (cid, persona_id, platform_inst, user_id, bot_id, plugin_set_resolved)
+    ):
         return {
-            "接口": state.get("livingmemory_status", ""),
-            "结论": "召回失败：" + type(exc).__name__ + "：" + str(exc)[:200],
+            "提供者": provider,
+            "接口": state.get("perspective_memory_status", ""),
+            "结论": "无法确认会话、人格、平台账号或会话插件范围；为避免读错记忆，未执行采样",
         }
+    try:
+        options = {
+            "query": query or "用户偏好、最近话题和未完成创作",
+            "session_context": {
+                "session_id": umo,
+                "scope": "private",
+                "platform": platform,
+                "user_id": user_id,
+                "bot_id": bot_id,
+                "persona_id": persona_id,
+                "cid": cid,
+            },
+            "top_k": 6,
+            "max_chars": 5000,
+        }
+        if provider == "拾光印象":
+            capabilities = set(getattr(bridge, "capabilities", ()) or ())
+            required = {"read_only_recall", "model_free_recall"}
+            if not required.issubset(capabilities):
+                return {"结论": "当前拾光印象接口不支持无副作用诊断，未执行采样"}
+            options.update(touch=False, use_models=False)
+        text = await asyncio.wait_for(bridge.compose_context(**options), 30)
+    except Exception as exc:
+        detail = type(exc).__name__
+        if provider != "拾光印象":
+            detail += "：" + str(exc)[:200]
+        return {
+            "接口": state.get("perspective_memory_status", "")
+            if provider == "拾光印象"
+            else state.get("livingmemory_status", ""),
+            "结论": "召回失败：" + detail,
+        }
+    entries = 0
+    for line in (text or "").splitlines():
+        try:
+            if isinstance(json.loads(line), list):
+                entries += 1
+        except (TypeError, json.JSONDecodeError):
+            continue
+    if not entries and text:
+        entries = len(re.findall(r"(?m)^\s*记忆\s*#\d+", text))
     return {
-        "提供者": state.get("memory_provider", ""),
-        "接口": state.get("livingmemory_status", ""),
-        "条数": text.count("记忆 #") if text else 0,
+        "提供者": provider,
+        "接口": state.get("perspective_memory_status", "")
+        if provider == "拾光印象"
+        else state.get("livingmemory_status", ""),
+        "条数": entries,
         "字数": len(text or ""),
         "内容": mask_digits(text or ""),
         "结论": "已召回" if text else "已连接但没召回任何记忆",
@@ -958,7 +1156,7 @@ async def inspect_runtime(owner):
         state = owner.states.get(umo, {})
         probe = livingmemory_probe(owner, umo)
         conclusion = probe.get("结论", "")
-        if conclusion == "可用":
+        if conclusion.startswith("可用"):
             memory_state = "ok"
         elif conclusion:
             memory_state = "error"
@@ -972,6 +1170,9 @@ async def inspect_runtime(owner):
                     "接口：" + str(probe["接口"]) if probe.get("接口") else "",
                     "上次读取：" + str(probe["上次读取结果"])
                     if probe.get("上次读取结果")
+                    else "",
+                    "上次写入：" + str(probe["上次写入结果"])
+                    if probe.get("上次写入结果")
                     else "",
                     "上次说明：" + str(probe["上次接口说明"])
                     if probe.get("上次接口说明")

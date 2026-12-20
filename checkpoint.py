@@ -17,8 +17,32 @@ MAX_CHECKPOINT_RESUMES = 4
 
 # Older prompts let a conversational share become a resumable task title.
 WORK_SHARE_TASK = re.compile(
-    r"(?:主动)?分享\s*《([^》\r\n]{1,200})》\s*(?:的)?\s*(?:全文|正文|片段|节选)?[。！!]?"
+    r"(?:主动)?分享\s*(?:(?:今天写的|刚写好的|(?:已|已经)?定稿的)"
+    r"(?:短文|短篇)?\s*)?《([^》\r\n]{1,200})》\s*"
+    r"(?:的)?\s*(?:全文|正文|片段|节选)?"
+    r"(?:[，,]\s*(?:作为|当作|换掉)[^\r\n]{1,80})?[。！!]?"
 )
+
+
+def retire_legacy_share_checkpoints(state):
+    """Close old conversational shares even if they were labelled actions."""
+    records = [state.get("execution_checkpoint", {})]
+    records.extend(state.get("execution_checkpoints", {}).values())
+    retired = set()
+    for record in records:
+        task = str(record.get("task") or "").strip()
+        if (
+            record.get("pending")
+            and not record.get("project_id")
+            and WORK_SHARE_TASK.fullmatch(task)
+        ):
+            record.update(pending=False, manual_review=False)
+            retired.add(task)
+    for field in ("future_task", "next_task"):
+        if str(state.get(field) or "").strip() in retired:
+            state[field] = ""
+    for task in retired:
+        clear_task_failure(state, task)
 
 
 def save_checkpoint(event):
@@ -296,7 +320,7 @@ def next_checkpoint(state, cid, now=None):
         if item.get("pending")
         and item.get("cid") == cid
         and not (
-            (item.get("contract") or {}).get("mode") in {None, "reply"}
+            not item.get("project_id")
             and WORK_SHARE_TASK.fullmatch(str(item.get("task") or "").strip())
         )
         and int(item.get("resume_count", 0)) < MAX_CHECKPOINT_RESUMES

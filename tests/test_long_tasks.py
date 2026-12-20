@@ -32,7 +32,8 @@ def executor(tmp_path, monkeypatch):
     monkeypatch.setattr(long_tasks.StarTools, "get_data_dir", lambda _: tmp_path)
     state = {}
 
-    async def prepare(_):
+    async def prepare(_, **kwargs):
+        assert kwargs.get("memory_enabled") is False
         return (
             SimpleNamespace(state=state, action_receipts=[], message_str="自主心跳"),
             {},

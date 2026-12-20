@@ -45,7 +45,9 @@ from .library import (
 from .library_management import add_text_work, organize_work, remove_work
 from .long_tasks import control_task as control_long_task
 from .long_tasks import create_task as create_long_task
-from .notes import NOTE_KINDS, migrate_user_notes
+from .note_cards import display_notes
+from .note_voice import can_write_card
+from .notes import NOTE_KINDS, migrate_user_notes, user_impression_signature
 from .outbox import (
     DispatchOutcome,
     enqueue_work,
@@ -144,7 +146,7 @@ class CompanionPageAPI:
         return {
             "status": "ok",
             "data": {
-                "ui_revision": "ui-3.0",
+                "ui_revision": "ui-3.1",
                 "enabled": owner.config.get("enabled", True),
                 "config": {
                     key: owner.config.get(key, spec.get("default"))
@@ -188,6 +190,18 @@ class CompanionPageAPI:
                         "pool": pool_snapshot(owner, state),
                         "state": {
                             **state,
+                            "notes": {
+                                key: dict(note, can_rewrite=can_write_card(note))
+                                if isinstance(note, dict)
+                                else note
+                                for key, note in display_notes(state).items()
+                            },
+                            "pending_note_messages": len(
+                                getattr(owner, "chat_note_evidence", {}).get(umo, [])
+                            ),
+                            "user_impression_status": owner.user_impression_status(
+                                state, umo
+                            ),
                             "work_library": library_views.get(umo, []),
                         },
                     }
@@ -451,8 +465,24 @@ class CompanionPageAPI:
             if not self.owner.config.get("enabled", True) or umo not in targets:
                 task.cancel()
         for umo, task in list(self.owner.chat_tasks.items()):
-            if not self.owner.config.get("enabled", True) or umo not in targets:
+            if (
+                not self.owner.config.get("enabled", True)
+                or not self.owner.config.get("chat_planning", True)
+                or umo not in targets
+            ):
                 task.cancel()
+        note_origins = (
+            set(getattr(self.owner, "chat_note_evidence", {}))
+            | set(getattr(self.owner, "chat_note_tasks", {}))
+            | set(getattr(self.owner, "chat_note_conversation_ids", {}))
+        )
+        for umo in note_origins:
+            if (
+                not self.owner.config.get("enabled", True)
+                or not self.owner.config.get("chat_planning", True)
+                or umo not in targets
+            ):
+                self.owner.clear_chat_note_review(umo)
         return {"status": "ok", "data": {"saved": True}}
 
     async def action(self):
@@ -554,6 +584,7 @@ class CompanionPageAPI:
             return {"status": "ok", "data": {"token": token}}
         state = owner.states.setdefault(umo, owner.new_state())
         migrate_user_notes(state)
+        note_signature_before = user_impression_signature(state)
         if action == "token_usage":
             usage = state.get("token_usage", {})
             today = datetime.now().astimezone().date().isoformat()
@@ -835,6 +866,32 @@ class CompanionPageAPI:
             enqueue_work(
                 state, body.get("id"), origin=source_origin, source_state=source_state
             )
+        elif action == "note_rewrite":
+            key = body.get("key")
+            note = state["notes"].get(key) if isinstance(key, str) else None
+            if not can_write_card(note):
+                raise ValueError("只可重写已确认、有原话且未固定的自动便签")
+            if not owner._note_collection_enabled(umo):
+                raise ValueError("请先启用自动整理并解除暂停")
+            task = owner.note_impression_tasks.get(umo)
+            if note.get("voice_status") == "pending" and task and not task.done():
+                raise ValueError("她正在写这条便签")
+            # A new character in this conversation may rewrite the card.
+            # A different conversation must not provide its dialogue.
+            if note.get("voice_cid"):
+                cid = await owner.context.conversation_manager.get_curr_conversation_id(
+                    umo
+                )
+                if cid != note["voice_cid"]:
+                    raise ValueError("请切回这条便签所在的对话再重写")
+                if state["notes"].get(key) is not note or not can_write_card(note):
+                    raise ValueError("便签已变化，请刷新后再试")
+            last = owner.chat_note_last_added.get(umo)
+            was_recent = last and last[3] == key and last[4] == note
+            note["voice_status"] = "pending"
+            if was_recent:
+                owner.chat_note_last_added[umo] = (*last[:4], dict(note))
+            owner.schedule_user_impression(umo, delay=0)
         elif action in {"note_save", "preference_save", "impression_save"}:
             if umo in owner.running or umo in owner.chat_tasks:
                 raise ValueError("正在执行或整理，请稍后修改关于你的记录")
@@ -856,6 +913,8 @@ class CompanionPageAPI:
                 state["notes"] = notes
             old = notes.get(replace_key or key) or {}
             renaming = bool(replace_key) and replace_key != key and replace_key in notes
+            if renaming and key in notes:
+                raise ValueError("已有同名主题，请换一个标题，避免覆盖其他记录")
             # 偏好只来自用户明确表达，天然是已确认的
             confirmed = (
                 True
@@ -914,6 +973,7 @@ class CompanionPageAPI:
                 notes[key]["confirmed"] = confirmed
                 if confirmed:
                     notes[key]["confirmed_at"] = time.time()
+                    notes[key].pop("retracted", None)
                 else:
                     notes[key].pop("confirmed_at", None)
             else:
@@ -927,6 +987,10 @@ class CompanionPageAPI:
             if not state.get("pending_message"):
                 raise ValueError("没有待补发的后台消息")
             state.pop("pending_message", None)
+        elif action == "impression_refresh":
+            if umo in owner.running or umo in owner.chat_tasks:
+                raise ValueError("正在行动或整理聊天，请稍后刷新印象")
+            owner.schedule_user_impression(umo, delay=0, force=True)
         elif action == "rhythm_reset":
             if umo in owner.running or umo in owner.chat_tasks:
                 raise ValueError("正在行动或整理计划，请稍后重置")
@@ -990,6 +1054,7 @@ class CompanionPageAPI:
             state.update(pause_until=time.time() + minutes * 60, pause_mode=mode)
             if mode == "all":
                 owner.revisions[umo] = owner.revisions.get(umo, 0) + 1
+                owner.clear_chat_note_review(umo)
                 if umo in owner.running:
                     owner.running[umo].cancel()
                 state["next_due"] = state["pause_until"]
@@ -1166,6 +1231,8 @@ class CompanionPageAPI:
         else:
             raise ValueError("不支持的操作")
         await owner.save()
+        if user_impression_signature(state) != note_signature_before:
+            owner.schedule_user_impression(umo)
         return {"status": "ok", "data": {"saved": True}}
 
     async def send_output(self, umo, item):
@@ -1185,7 +1252,7 @@ class CompanionPageAPI:
         adapter = None
         error = ""
         try:
-            event, *_ = await owner.prepare(umo)
+            event, *_ = await owner.prepare(umo, memory_enabled=False)
             event.is_outbox_dispatch = True
             adapter = CompanionAdapter(owner, event)
             event.companion_adapter = adapter

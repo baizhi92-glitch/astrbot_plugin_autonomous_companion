@@ -198,7 +198,7 @@ async def run_task(owner, umo, job):
         await owner.save()
         if not is_current():
             return None
-        event, persona, provider, _, _ = await owner.prepare(umo)
+        event, persona, provider, _, _ = await owner.prepare(umo, memory_enabled=False)
         if not is_current():
             return None
         event.quiet = True
