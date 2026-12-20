@@ -555,20 +555,42 @@ def backfill_library(state):
             status=status if status in {"drafting", "finished"} else None,
         )
         indexed.add(path)
+    works = state.setdefault("work_library", [])
+    indexed_ids = {row.get("id") for row in works}
+    indexed_ids.update(state.get("library_removed", {}))
+    indexed_urls = {}
+    for work in works:
+        url = work.get("url")
+        if isinstance(url, str) and url:
+            indexed_urls.setdefault(url, []).append(work)
+
     for artifact in state.get("task_artifacts", []):
-        count += catalogue_receipt(
-            state,
-            artifact.get("producer", "run_template"),
-            json.dumps(
-                {
-                    "status": "completed",
-                    "outputs": {"image": {"type": "image", "url": artifact["url"]}},
-                }
-            ),
-        )
-        for work in state.get("work_library", []):
-            if work.get("url") == artifact["url"]:
-                work["shared"] = artifact.get("status", "unknown")
+        if not isinstance(artifact, dict):
+            continue
+        url = artifact.get("url")
+        if not isinstance(url, str) or not url:
+            continue
+        identifier = hashlib.sha256(url.encode()).hexdigest()[:20]
+        if identifier not in indexed_ids:
+            before = len(works)
+            count += catalogue_receipt(
+                state,
+                artifact.get("producer", "run_template"),
+                json.dumps(
+                    {
+                        "status": "completed",
+                        "outputs": {"image": {"type": "image", "url": url}},
+                    }
+                ),
+            )
+            indexed_ids.add(identifier)
+            for work in works[before:]:
+                indexed_ids.add(work.get("id"))
+                work_url = work.get("url")
+                if isinstance(work_url, str) and work_url:
+                    indexed_urls.setdefault(work_url, []).append(work)
+        for work in indexed_urls.get(url, ()):
+            work["shared"] = artifact.get("status", "unknown")
     for record in [state.get("execution_checkpoint", {}), state.get("last_turn", {})]:
         for receipt in record.get("receipts", record.get("tool_receipts", [])):
             if receipt.get("tool") != "autonomous_save_work":

@@ -341,6 +341,30 @@ test("note panel labels the kind of every row and keeps staleness and history", 
   assert.match(html, /data-note-delete="宠物"/);
 });
 
+test("note cards show a summary above the quote without changing their storage keys", () => {
+  const h = harness();
+  load(h, baseState({
+    notes: {
+      "喝咖啡哦": { value: "我喜欢喝咖啡哦", kind: "interest", confirmed: true,
+        title: "咖啡口味", summary: "小林喜欢喝咖啡。", evidence: "我喜欢喝咖啡哦", updated_at: NOW },
+      "旧卡片": { value: "已经整理好的正文", kind: "fact", evidence: "原句", confirmed: true, updated_at: NOW - 20 },
+    },
+    last_note_review: { at: NOW, messages: 3, added: 1, semantic: 1, rejected: 2, unmatched: 1 },
+    rhythm_minutes: 45, rounds: 1,
+  }));
+  h.run("renderPlans();");
+  const html = h.byId("plans-content").innerHTML;
+  assert.match(html, /<span>咖啡口味<\/span>/);
+  assert.match(html, /小林喜欢喝咖啡。/);
+  assert.match(html, /原话：我喜欢喝咖啡哦/);
+  assert.equal((html.match(/我喜欢喝咖啡哦/g) || []).length, 1);
+  assert.match(html, /data-note-edit="喝咖啡哦"/);
+  assert.match(html, /已经整理好的正文/);
+  assert.match(html, /按语义核实 1 条/);
+  assert.match(html, /1 条未对上完整原话/);
+  assert.match(html, /1 条未确认为长期记录/);
+});
+
 test("note panel separates confirmed rows from guesses and explains itself when empty", () => {
   const h = harness();
   load(h, baseState({
@@ -411,4 +435,34 @@ test("activity panel draws one bar per hour and refuses to guess from few sample
   const emptyHtml = empty.byId("plans-content").innerHTML;
   assert.match(emptyHtml, /还看不出规律/);
   assert.doesNotMatch(emptyHtml, /常在线/);
+});
+
+
+test("private note controls show checked prose, retain quotes and send stable keys", async () => {
+  const h = harness();
+  const evidence = "文笔细腻，意蕴很足呢";
+  load(h, baseState({
+    notes: {
+      文笔: { source: "chat", value: evidence, evidence, kind: "interest", confirmed: true,
+        can_rewrite: true, title: "他眼里的《天窗》", summary: "他读我的《天窗》，欣赏的是文笔细腻，还有那份意蕴。", voice_status: "ready" },
+      口味: { source: "chat", value: "喜欢咖啡", evidence: "喜欢咖啡", kind: "interest",
+        can_rewrite: true, confirmed: true, voice_status: "pending" },
+      手写: { source: "manual", value: "早睡", kind: "preference", confirmed: true, can_rewrite: false },
+    },
+    user_impression_status: "updating",
+  }));
+  const button = { dataset: { noteRewrite: "文笔" } };
+  h.context.document.querySelectorAll = (selector) => selector === "[data-note-rewrite]" ? [button] : [];
+  h.run("perform = async (body) => { globalThis.lastRequest = body; }; renderPlans();");
+  const html = h.byId("plans-content").innerHTML;
+  assert.match(html, /她写的/);
+  assert.match(html, /她正在写这张便签/);
+  assert.match(html, /他眼里的《天窗》/);
+  assert.match(html, /他读我的《天窗》，欣赏的是文笔细腻，还有那份意蕴。/);
+  assert.match(html, /原话：文笔细腻，意蕴很足呢/);
+  assert.equal((html.match(/data-note-rewrite=/g) || []).length, 1);
+  await button.onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.context.lastRequest)), { action: "note_rewrite", umo: UMO, key: "文笔" });
+  h.run("data.sessions[0].state.notes['口味'].voice_status = 'unverified'; renderPlans();");
+  assert.match(h.byId("plans-content").innerHTML, /没能核对上原话/);
 });

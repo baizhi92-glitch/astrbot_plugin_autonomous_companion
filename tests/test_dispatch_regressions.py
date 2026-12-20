@@ -153,6 +153,19 @@ async def test_outbox_receipt_matches_transport(transport, case):
 
 
 @pytest.mark.asyncio
+async def test_unsent_proactive_text_is_not_recorded_as_memory(transport):
+    owner, event, _ = transport
+    recorder = AsyncMock()
+    owner.memory_bridge = lambda _: SimpleNamespace(record_visible_turn=recorder)
+    owner.context.send_message.return_value = False
+
+    with pytest.raises(RuntimeError, match="No matching platform"):
+        await owner.deliver(event, main.MessageChain().message("这句话没有发送成功"))
+
+    recorder.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "kind,suffix,raw",
     [

@@ -31,6 +31,7 @@ def dashboard():
         chat_tasks={},
         revisions={},
         target_origins=lambda: [ORIGIN],
+        user_impression_status=lambda _state, _umo="": "empty",
         new_state=dict,
         interval=lambda _state: 60,
         number=lambda _key, default, *_bounds: default,

@@ -19,6 +19,11 @@
   "type": "bool",
   "default": true
  },
+ "perspective_memory_integration": {
+  "description": "可选适配拾光印象：按当前人格与会话读取核心记忆、经历和观点，并在主动文字成功发送后记录原话。关闭只停用这条适配，不影响双方各自独立运行，也不改变其他记忆插件的开关。",
+  "type": "bool",
+  "default": true
+ },
  "enabled": {
   "description": "启用自主心跳调度",
   "type": "bool",
@@ -143,6 +148,13 @@
   "description": "记着的偏好多少天未更新就标记为可能过时（她会在开口前重新确认，网页显示“较久未更新”）；固定的偏好和事实、爱好不受影响",
   "type": "int",
   "default": 90
+ },
+ "notes_prompt_chars": {
+  "description": "主动轮便签的字符上限；嵌入模型和重排序模型可用时自动做语义筛选",
+  "type": "int",
+  "default": 1500,
+  "min": 500,
+  "max": 6000
  },
  "activity_half_life_days": {
   "description": "用户活跃时间的统计多久淡化一半（天）：越早的发言权重越低，作息变了会自动跟上；样本不足时不作判断",

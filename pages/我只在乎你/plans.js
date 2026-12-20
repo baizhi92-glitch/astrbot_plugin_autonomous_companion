@@ -100,15 +100,56 @@ function renderPlans() {
   const jobTone = status => status === "running" ? "accent" : status === "completed" ? "ok" : status === "failed" ? "bad" : status === "waiting" ? "warn" : "";
   const jobCard = job => `<details class="work nb-subcard" ${["running", "waiting", "failed"].includes(job.status) ? "open" : ""}><summary><span class="work-kind">后台</span><span class="work-title">${escapeHTML(job.title)}</span><span class="pill ${jobTone(job.status)}">${escapeHTML(({queued:"排队中",running:"执行中",waiting:"等待核对",paused:"已暂停",failed:"失败",completed:"已完成",cancelled:"已取消"})[job.status] || job.status)}</span></summary><div class="work-detail stack"><p>${escapeHTML(job.goal)}</p><p class="hint">已推进 ${job.steps} 个阶段 · 尝试 ${job.attempts} 次</p>${job.error ? `<p class="hint" data-tone="bad">${escapeHTML(job.error)}</p>` : ""}<pre class="text-preview">${escapeHTML(job.result || "尚无结果")}</pre><details><summary>阶段记录（${(job.log || []).length}）</summary>${(job.log || []).map(entry => `<p class="hint">${timeText(entry.at)} · ${escapeHTML(entry.summary)}</p>`).join("") || '<p class="hint">暂无阶段记录</p>'}</details><div class="actions">${([...(["queued","running"].includes(job.status) ? ["pause","cancel"] : ["paused","waiting","failed"].includes(job.status) ? ["resume","cancel"] : []), "delete"]).map(op => `<button class="btn-small ${op === "delete" ? "btn-danger" : ""}" data-long-task="${escapeHTML(job.id)}" data-operation="${op}" type="button">${({pause:"暂停",resume:"核对后恢复",cancel:"取消",delete:"删除记录"})[op]}</button>`).join("")}</div></div></details>`;
 
-  const allNotes = Object.entries(s.state.notes || {}).sort((a, b) => {
-    const rank = ([, note]) => (note.kind === "preference" ? 2 : note.confirmed ? 1 : 0);
-    return rank(b) - rank(a);
-  });
-  const pendingCount = allNotes.filter(([, note]) => note.kind !== "preference" && !note.confirmed).length;
+  const allNotes = Object.entries(s.state.notes || {}).sort((a, b) =>
+    Number(b[1].updated_at || b[1].created_at || 0) - Number(a[1].updated_at || a[1].created_at || 0)
+  );
+  const review = s.state.last_note_review;
+  const pendingMessages = Number(s.state.pending_note_messages || 0);
+  const reviewParts = [];
+  if (settings.enabled === false || settings.chat_planning === false || s.active === false) {
+    reviewParts.push("自动整理已关闭");
+  } else if (s.state.pause_mode === "all" && s.state.pause_until > Date.now() / 1000) {
+    reviewParts.push("自动整理已暂停");
+  } else if (pendingMessages) {
+    reviewParts.push(`有 ${pendingMessages} 条消息等待整理`);
+  }
+  if (review && review.at) {
+    reviewParts.push(`上次整理 ${timeText(review.at)} · 看过 ${review.messages} 条消息`);
+    if (review.added) reviewParts.push(`新增 ${review.added} 条`);
+    if (review.updated > review.retracted) reviewParts.push(`更新 ${review.updated - review.retracted} 条`);
+    if (review.retracted) reviewParts.push("已将你撤回的内容转为待确认");
+    if (review.local) reviewParts.push(`本机补记 ${review.local} 条`);
+    if (review.unchanged) reviewParts.push(`${review.unchanged} 条已记过`);
+    if (review.semantic) reviewParts.push(`按语义核实 ${review.semantic} 条`);
+    if (review.unmatched) reviewParts.push(`${review.unmatched} 条未对上完整原话`);
+    if (review.rejected > (review.unmatched || 0)) reviewParts.push(`${review.rejected - (review.unmatched || 0)} 条未确认为长期记录`);
+    if (review.check_missing) reviewParts.push("部分内容复核未完成，已用本机规则检查");
+    if (review.model_failed) reviewParts.push("模型整理失败，已用本机规则检查");
+    else if (!review.added && !review.updated && !review.unchanged && !review.rejected) {
+      reviewParts.push("没有发现明确的长期偏好或习惯");
+    }
+  }
+  const impressionStatus = s.state.user_impression_status || "pending";
+  const impressionText = impressionStatus === "ready"
+    ? String(s.state.user_impression || "")
+    : impressionStatus === "updating" ? "正在根据当前便签整理印象……"
+      : impressionStatus === "failed" ? "这次没有整理成功。可以稍后重试。"
+        : impressionStatus === "empty" ? "目前还没有已确认的偏好、事实或爱好。"
+          : "便签有更新，正在准备新的印象。";
+  const impressionNoteCount = allNotes.filter(([, note]) => !note.retracted && (note.kind === "preference" || note.confirmed)).length;
+  const impressionUpdated = impressionStatus === "ready" && s.state.user_impression_at
+    ? "最近整理于 " + timeText(s.state.user_impression_at)
+    : impressionStatus === "ready" ? "根据目前已确认的便签整理"
+      : impressionStatus === "failed" ? "可点击重新整理"
+        : impressionStatus === "empty" ? "添加并确认便签后会自动整理"
+          : "原有便签不会被改写";
+  const pendingCount = allNotes.filter(([, note]) => note.retracted || (note.kind !== "preference" && !note.confirmed)).length;
+  if (!pendingCount && notesFilter === "pending") notesFilter = "all";
   const notes = allNotes.filter(([, note]) => {
     if (notesFilter === "pending") return !note.confirmed;
     if (notesFilter === "preference") return note.kind === "preference";
-    if (notesFilter === "fact") return note.kind !== "preference";
+    if (notesFilter === "interest") return note.kind === "interest";
+    if (notesFilter === "fact") return note.kind === "fact";
     return true;
   });
   const activityInfo = describeActivity(s.state.activity, settings);
@@ -282,37 +323,57 @@ function renderPlans() {
               <div>
                 <span class="nb-folio">PAGE 05–06 · SCRAPBOOK OF YOU</span>
                 <h3>关于你的便签墙</h3>
-                <p class="nb-lead">她只有在聊天里真的听到你的<strong>互动偏好</strong>与<strong>事实</strong>才会记下，保留原话，绝不编造。</p>
+                <p class="nb-lead">她会用自己的口吻记下你喜欢什么、在意哪些细节、希望怎样相处。「让她重写」保留原话，只改写法。「重新整理」更新整体印象。</p>
+                ${reviewParts.length ? `<p class="nb-sub" role="status">${escapeHTML(reviewParts.join(" · "))}</p>` : ""}
               </div>
               <div class="actions">
                 <span class="pill">共 ${allNotes.length} 条${pendingCount ? ` · ${pendingCount} 条待确认` : ""}</span>
                 <button id="add-note" class="btn-small btn-rose" type="button">+ 贴一条</button>
               </div>
             </div>
+            <article class="nb-project nb-user-impression">
+              <div class="nb-project-head">
+                <h4>她眼中的你</h4>
+                <button id="refresh-impression" class="btn-small" type="button">重新整理</button>
+              </div>
+              <p class="nb-lead">${escapeHTML(impressionText)}</p>
+              <p class="nb-sub">${escapeHTML(impressionUpdated)} · 参考 ${impressionNoteCount} 条已确认记录。整理结果只用于主动聊天，原始便签仍在下方。</p>
+            </article>
             <div id="notes-wall-body">
               ${allNotes.length ? `<div class="nb-filter-row" role="group" aria-label="按记录类型筛选">
-                ${[["all", `全部 ${allNotes.length}`], ["preference", "偏好"], ["fact", "事实与爱好"], ...(pendingCount ? [["pending", `待确认 ${pendingCount}`]] : [])]
+                ${[["all", `全部 ${allNotes.length}`], ["preference", "互动偏好"], ["interest", "口味与爱好"], ["fact", "习惯与事实"], ...(pendingCount ? [["pending", `待确认 ${pendingCount}`]] : [])]
                   .map(([id, text]) => `<button type="button" class="chip ${notesFilter === id ? "active" : ""}" data-note-filter="${id}">${text}</button>`).join("")}
               </div>` : ""}
               <div class="sticky-notes-wall nb-scrapbook-grid">
                 ${notes.map(([key, note]) => {
                   const kindLabel = note.kind === "preference" ? "偏好" : note.kind === "interest" ? "爱好" : "事实";
+                  const writing = note.voice_status === "pending" && impressionStatus === "updating";
+                  const voiceHint = ({
+                    pending: writing ? "她正在写这张便签……" : "上次没写完，可以点「让她重写」重试",
+                    unverified: "改写没能核对上原话或偏离了你的意思，已保留原内容",
+                    fallback: "这次没能写好，已保留原内容",
+                    no_persona: "当前没有可用人格，已保留原内容",
+                    stale: "原对话已切换，已保留原内容",
+                  })[note.voice_status] || "";
                   const stale = note.kind === "preference" && !note.pinned && note.updated_at && Date.now() / 1000 - note.updated_at > (settings.preference_stale_days || 90) * 86400;
                   return `
                   <article class="nb-sticky ${note.kind === "preference" ? "is-pref" : ""} ${note.pinned ? "is-pinned" : ""}">
                     <div class="item-title">
                       <span class="pill ${note.kind === "fact" ? "" : "accent"}">${kindLabel}</span>
-                      <span>${escapeHTML(key)}</span>
-                      ${note.confirmed ? "" : '<span class="pill warn">未确认</span>'}
+                      <span>${escapeHTML(note.title || key)}</span>
+                      ${note.retracted ? '<span class="pill warn">已撤回，不用于聊天</span>' : note.confirmed ? "" : '<span class="pill warn">未确认</span>'}
                       ${note.pinned ? '<span class="pill gold">固定</span>' : ""}
                       ${stale ? '<span class="pill warn">较久未更新</span>' : ""}
                       ${note.source === "manual" ? '<span class="pill">手动记录</span>' : ""}
+                      ${note.voice_status === "ready" ? '<span class="pill">她写的</span>' : ""}
                     </div>
-                    <div class="nb-sticky-val">${escapeHTML(note.value)}</div>
+                    <div class="nb-sticky-val">${escapeHTML(note.summary || note.value)}</div>
+                    ${note.can_rewrite && voiceHint ? `<div class="nb-sub" role="status">${escapeHTML(voiceHint)}</div>` : ""}
                     <div class="nb-sub">${note.evidence === "用户手动添加" ? "手动添加" : "原话：" + escapeHTML(note.evidence || "")} · 更新 ${note.updated_at ? timeText(note.updated_at) : "未知"}${note.confirmed && note.confirmed_at ? " · 确认于 " + timeText(note.confirmed_at) : ""}${note.previous ? " · 之前是：" + escapeHTML(clipText(note.previous, 40)) : ""}</div>
                     <div class="actions">
                       ${note.confirmed ? "" : `<button data-note-confirm="${escapeHTML(key)}" class="btn-small btn-rose" type="button">确认</button>`}
                       <button data-note-pin="${escapeHTML(key)}" data-pinned="${note.pinned ? "1" : "0"}" class="btn-small" type="button">${note.pinned ? "取消固定" : "固定"}</button>
+                      ${note.can_rewrite && !writing ? `<button data-note-rewrite="${escapeHTML(key)}" class="btn-small" type="button">让她重写</button>` : ""}
                       <button data-note-edit="${escapeHTML(key)}" class="btn-small" type="button">修改</button>
                       <button data-note-delete="${escapeHTML(key)}" class="btn-small btn-danger" type="button">删除</button>
                     </div>
@@ -454,8 +515,8 @@ function renderPlans() {
   const submitNote = async (key0) => {
     const note = (s.state.notes || {})[key0] || {};
     const result = await pageForm(key0 ? "修改这条记录" : "添加一条关于你的记录", [
-      { label: "主题（例如 作息、宠物、爱好、工作）", value: key0 || "", maxLength: 80, placeholder: "稳定的短标签，同一件事复用同一个" },
-      { label: "内容（越接近原话越好）", value: note.value || "", maxLength: 600 },
+      { label: "主题（例如 作息、宠物、爱好、工作）", value: note.title || key0 || "", maxLength: 80, placeholder: "稳定的短标签，同一件事复用同一个" },
+      { label: note.voice_status ? "记录的事实（修改后转为手动便签）" : "内容（越接近原话越好）", value: (note.voice_status ? note.value : note.summary || note.value) || "", maxLength: 600 },
       { label: "类型", value: note.kind || "fact", options: [
         { label: "事实：身份、宠物、工作、日程这类", value: "fact" },
         { label: "爱好：喜欢什么、口味、习惯", value: "interest" },
@@ -465,9 +526,19 @@ function renderPlans() {
     if (!result) return;
     const [key, value, kind] = result.map(item => String(item || "").trim());
     if (!key || !value) { notice("主题和内容都不能为空"); return; }
-    perform({ umo: s.umo, action: "note_save", key, value, kind: kind || "fact", replace_key: key0 || "" });
+    if (key0 && key !== key0 && Object.hasOwn(s.state.notes || {}, key)) {
+      notice("已有同名主题，请换一个标题，避免覆盖其他记录。"); return;
+    }
+    perform({ umo: s.umo, action: "note_save", key, value, kind: kind || "fact", replace_key: key0 || "", evidence: note.evidence || "" });
   };
   $("add-note").onclick = () => submitNote("");
+  const refreshImpression = $("refresh-impression");
+  if (refreshImpression) {
+    refreshImpression.onclick = () => perform({ umo: s.umo, action: "impression_refresh" });
+  }
+  document.querySelectorAll("[data-note-rewrite]").forEach(element => {
+    element.onclick = () => perform({ umo: s.umo, action: "note_rewrite", key: element.dataset.noteRewrite });
+  });
   document.querySelectorAll("[data-note-edit]").forEach(element => { element.onclick = () => submitNote(element.dataset.noteEdit); });
   document.querySelectorAll("[data-note-pin]").forEach(element => { element.onclick = () => perform({ umo: s.umo, action: "note_pin", key: element.dataset.notePin, pinned: element.dataset.pinned !== "1" }); });
   document.querySelectorAll("[data-note-confirm]").forEach(element => { element.onclick = () => perform({ umo: s.umo, action: "note_confirm", key: element.dataset.noteConfirm, confirmed: true }); });

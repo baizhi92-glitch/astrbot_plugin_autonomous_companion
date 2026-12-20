@@ -725,7 +725,7 @@ function renderActivity() {
   const session = selectedSession("activity-target");
   const host = $("activity-content");
   if (!session) { host.innerHTML = '<div class="empty">先添加一个陪伴对象。</div>'; return; }
-  const signature = [session.umo, activityFilter, session.state.events, session.state.journal, session.state.last_turn, session.state.evidence, session.state.stalls, session.state.comfyui_observation, session.state.progress, session.state.template_mcp_status, session.state.memory_status];
+  const signature = [session.umo, activityFilter, session.state.events, session.state.journal, session.state.last_turn, session.state.evidence, session.state.stalls, session.state.comfyui_observation, session.state.progress, session.state.template_mcp_status, session.state.memory_status, session.state.memory_write_status, session.state.memory_provider, session.state.perspective_memory_status, session.state.livingmemory_status];
   if (!changed("activity", signature)) return;
 
   const events = session.state.events || [];
@@ -785,7 +785,8 @@ function renderActivity() {
             ${Object.entries(session.state.stalls || {}).map(([key, item]) => `<p class="hint">${escapeHTML(key.split(":")[0])} · 同一失败 ${item.count} 次 · ${escapeHTML(item.reason)}${item.until > Date.now() / 1000 ? " · 暂缓至 " + timeText(item.until) : ""}</p>`).join("")}
             ${session.state.comfyui_observation ? `<p class="hint">ComfyUI ${timeText(session.state.comfyui_observation.checked_at)} · ${escapeHTML(session.state.comfyui_observation.url)} · ${escapeHTML(session.state.comfyui_observation.detail)}</p>` : ""}
             <p class="hint">模板工具连接：${escapeHTML(session.state.template_mcp_status || "尚未检查")}</p>
-            <p class="hint">记忆联动：${escapeHTML(session.state.memory_status || "首次行动时检查")}</p>
+            <p class="hint">记忆联动：${escapeHTML([session.state.memory_status, session.state.perspective_memory_status, session.state.livingmemory_status].filter(Boolean).join(" · ") || "首次行动时检查")}</p>
+            <p class="hint">最近记忆写入：${escapeHTML(session.state.memory_write_status || "尚未发送可记录文字")}</p>
           </div>
         </details>
       </aside>
@@ -829,11 +830,11 @@ function renderActivity() {
 
 const groups = [
   ["对象与运行",["targets","platform_id","enabled"],"设置谁会收到陪伴消息。"],
-  ["陪伴与人格",["companion_integration","livingmemory_integration","expose_plugin_hooks","proactive_segmented_reply","proactive_segment_chars","proactive_segment_interval_ms","general_execution_contract","task_completion_message","natural_task_closing","extra_prompt"],"调整消息怎么发、任务怎么收尾，以及和其他插件怎么配合。"],
+  ["陪伴与人格",["companion_integration","livingmemory_integration","perspective_memory_integration","expose_plugin_hooks","proactive_segmented_reply","proactive_segment_chars","proactive_segment_interval_ms","general_execution_contract","task_completion_message","natural_task_closing","extra_prompt"],"调整消息怎么发、任务怎么收尾，以及各自独立的可选适配。"],
   ["节奏与自主性",["manual_task_ttl_minutes","adaptive_frequency","frequency_min_minutes","frequency_max_minutes","interval_minutes","jitter_minutes","continuation_window_minutes","max_rounds","tool_event_wakeup"],"调整多久判断一次，以及一段时间内最多做几轮。"],
   ["自己约定的开口",["self_scheduled_speak","next_speak_min_minutes","next_speak_max_minutes","speak_schedule_limit","speak_wish_ttl_hours"],"调整她能约多远、同时保留几个约定，以及没说出口的话保留多久。"],
   ["夜间与晨间",["split_night_budget","night_window_start_hour","night_window_end_hour","night_budget_percent","morning_report_enabled","morning_report_hour","morning_report_min_gap_hours","morning_report_max_chars","morning_report_timeout_seconds"],"为夜间单独计算额度，或让她早上讲讲昨晚发生了什么。"],
-  ["记忆与整理",["chat_planning","preference_stale_days","activity_half_life_days","action_digest_chars","external_text_chars"],"调整怎么从聊天整理计划、多久复核偏好，以及读多少外部文字。"],
+  ["记忆与整理",["chat_planning","preference_stale_days","notes_prompt_chars","activity_half_life_days","action_digest_chars","external_text_chars"],"调整怎么从聊天整理计划、主动轮参考多少便签、多久复核偏好，以及读多少外部文字。"],
   ["每日预算 · 每个对象独立",["ignore_budget_while_active","daily_check_limit","daily_round_limit","daily_tool_limit","daily_message_limit"],"分别限制每天判断、行动、调用工具和尝试发消息的次数。"],
   ["工具、超时与上下文",["max_tool_calls","max_agent_steps","turn_timeout_seconds","tool_timeout_seconds","recent_chat_grace_seconds","history_messages","history_chars","memory_timeout_seconds","allowed_tools","check_comfyui_each_round","comfyui_url","template_mcp_server"],"控制每轮能用哪些工具、等多久，以及参考多少聊天内容。"],
   ["文件与命令",["file_tools_enabled","file_tools_root","file_tools_extra_read_roots","file_tools_snapshot_before_write","allow_shell_commands","shell_command_timeout"],"设置可访问的本机目录、写入前备份，以及是否允许执行命令。"],
@@ -845,6 +846,7 @@ const groups = [
 const names = {
   enabled: "持续运行", targets: "对象 QQ 号", platform_id: "QQ 平台实例",
   companion_integration: "可选适配我会永远陪着你", livingmemory_integration: "适配 LivingMemory",
+  perspective_memory_integration: "适配拾光印象",
   expose_plugin_hooks: "对外暴露插件钩子",
   proactive_segmented_reply: "她的消息分段发送",
   proactive_segment_chars: "每段最多 / 字",
@@ -868,6 +870,7 @@ const names = {
   morning_report_max_chars: "这段最多 / 字",
   morning_report_timeout_seconds: "生成超时 / 秒",
   preference_stale_days: "偏好多久算过时 / 天",
+  notes_prompt_chars: "主动轮参考便签上限 / 字",
   activity_half_life_days: "活跃统计多久淡化一半 / 天",
   action_digest_chars: "做事摘要最多 / 字",
   external_text_chars: "外部文本最多 / 字",
@@ -1118,7 +1121,7 @@ async function refresh() {
   refreshing = true;
   try {
     data = await api("GET", "snapshot");
-    if (data.ui_revision && data.ui_revision !== "ui-3.0") notice("网页已更新，但后台仍是旧版接口，请重载「我只在乎你」插件后再刷新。", "bad");
+    if (data.ui_revision && data.ui_revision !== "ui-3.1") notice("网页已更新，但后台仍是旧版接口，请重载「我只在乎你」插件后再刷新。", "bad");
     if (!activePageDialogs) render();
     const updated = $("updated-at");
     if (updated) updated.textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN");
@@ -1171,6 +1174,7 @@ async function perform(body) {
       notice(prefix + detail + "。", compilation?.status === "blocked" ? "warn" : "ok");
     } else notice(
       result.decision ? "预览：" + JSON.stringify(result.decision)
+        : body.action === "note_rewrite" ? "已请她重写，原话会保留。"
         : body.action === "companion_sync" ? result.message
         : body.action === "work_rescan" ? "已检查并补录 " + result.indexed + " 份文本文件。"
         : body.action === "now" ? "已安排自主判断，她可以选择行动或沉默。"

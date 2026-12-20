@@ -4,6 +4,8 @@
 用户这个人。三者放在同一个映射里，用 kind 区分，避免两套结构重复维护。
 """
 
+import hashlib
+import json
 import re
 import time
 
@@ -31,6 +33,46 @@ _PREFERENCE_RECURRING = re.compile(
 NOTE_KINDS = ("preference", "fact", "interest")
 
 NOTE_KIND_LABELS = {"preference": "偏好", "fact": "事实", "interest": "爱好"}
+IMPRESSION_VERSION = 3
+
+
+def prompt_notes(state: dict) -> dict:
+    """Return notes eligible for conversation context, excluding withdrawn claims."""
+    notes = state.get("notes")
+    if not isinstance(notes, dict):
+        return {}
+    return {
+        key: item
+        for key, item in notes.items()
+        if isinstance(item, dict) and not item.get("retracted")
+    }
+
+
+def impression_notes(state: dict) -> list[dict[str, str]]:
+    """Return the confirmed source notes used to describe the user's profile."""
+    rows = []
+    for key, item in prompt_notes(state).items():
+        value = str(item.get("value") or "").strip()
+        kind = note_kind(item)
+        if not value or (kind != "preference" and not item.get("confirmed")):
+            continue
+        row = {"key": str(key)[:80], "kind": kind, "value": value[:600]}
+        if item.get("source") == "chat" and value in str(item.get("evidence") or ""):
+            row["speaker"] = "user"
+            if kind == "interest" and item.get("discussion_topic"):
+                row["discussion_topic"] = item["discussion_topic"]
+        rows.append(row)
+    return sorted(rows, key=lambda row: (row["kind"], row["key"], row["value"]))
+
+
+def user_impression_signature(state: dict) -> str:
+    """Fingerprint the current verified notes and the summary prompt version."""
+    payload = {
+        "version": IMPRESSION_VERSION,
+        "notes": impression_notes(state),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def preference_identity(value: str) -> tuple[tuple[str, str], str, bool]:
