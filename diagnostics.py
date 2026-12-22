@@ -924,7 +924,7 @@ def render_markdown(report: dict) -> str:
     Returns:
         Markdown text.
     """
-    lines = ["# 我只在乎你 · 诊断包", ""]
+    lines = ["# 爱：我只在乎你 · 诊断包", ""]
     for name, value in report.get("运行环境", {}).items():
         lines.append(f"- {name}: {value}")
     lines += ["", f"- 生成时间: {report.get('生成时间', '')}", ""]

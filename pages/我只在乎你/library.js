@@ -12,7 +12,7 @@ const workPageSize = 20;
 const compileSelection = new Set();
 const referenceProducers = new Set(["safe_read", "file_hash", "autonomous_read_file", "read_file", "autonomous_list_files", "autonomous_search_files"]);
 const workSourceLabels = {
-  private_companion: "陪伴作品库", autonomous_save_work: "自主创作", manual: "手动添加",
+  private_companion: "陪伴作品库", private_companion_import: "从陪伴作品库导入", autonomous_save_work: "自主创作", manual: "手动添加",
   run_template: "生成图片", safe_write: "保存文件", actual_output_dispatch: "已投递记录",
   safe_read: "读取文件", autonomous_read_file: "读取文件", read_file: "读取文件",
   file_hash: "校验文件", autonomous_list_files: "列出文件", autonomous_search_files: "检索文件",
@@ -62,7 +62,7 @@ function uniqueLibrary(works, marks = {}) {
     }
     entry.aliases.push(item.id);
     entry.records.push(item);
-    entry.companion_copy ||= item.producer === "private_companion";
+    entry.companion_copy ||= ["private_companion", "private_companion_import"].includes(item.producer);
     entry.reference_only &&= referenceProducers.has(item.producer);
   }
   return [...groups.values()];
@@ -222,7 +222,8 @@ function renderWorks(openWorkId) {
           <input id="work-search" type="text" inputmode="search" value="${escapeHTML(workSearch)}" placeholder="按画题、系列或路径检索展品…" aria-label="搜索作品目录">
         </div>
         <div class="museum-actions">
-          <button id="sync-companion" class="btn-small ${firstRun ? "btn-rose" : ""}" type="button">同步作品</button>
+          <button id="sync-companion" class="btn-small ${firstRun ? "btn-rose" : ""}" type="button">检查陪伴作品</button>
+          <button id="import-companion-works" class="btn-small btn-rose" type="button">导入陪伴作品</button>
           <button id="add-text-work" class="btn-small" type="button">+ 收录手稿</button>
           <button id="jump-works-outbox" class="btn-small ${pendingCount ? "btn-rose" : ""}" type="button">成果箱${pendingCount ? ` <span class="outbox-badge">${pendingCount}</span>` : ""}</button>
         </div>
@@ -444,6 +445,31 @@ function renderWorks(openWorkId) {
   $("filter-work-references").onclick = () => { showWorkReferences = !showWorkReferences; companionOnly = false; workFilter = "all"; workPage = 0; renderWorks(); };
   $("filter-companion").onclick = () => { companionOnly = !companionOnly; workPage = 0; renderWorks(); };
   $("sync-companion").onclick = () => perform({ umo: s.umo, action: "companion_sync" });
+  $("import-companion-works").onclick = async event => {
+    const button = event.currentTarget;
+    if (busy || button.disabled) return;
+    button.disabled = true;
+    notice("正在读取当前私聊可访问的陪伴作品…");
+    try {
+      const result = await api("POST", "action", { umo: s.umo, action: "companion_list_works" });
+      const works = Array.isArray(result.works) ? result.works : [];
+      if (!works.length) {
+        notice("当前陪伴作品库没有可导入的文本作品。", "warn");
+        return;
+      }
+      const ids = await pageChooseMany("选择要复制到本地作品库的作品（草稿也可以导入）", works, 10);
+      if (ids?.length) {
+        const versions = Object.fromEntries(works.filter(work => ids.includes(work.id)).map(work => [work.id, work.version_id]));
+        await perform({ umo: s.umo, action: "companion_import_works", ids, versions });
+      } else {
+        notice("已取消导入。", "");
+      }
+    } catch (error) {
+      notice("读取陪伴作品失败：" + error.message, "bad");
+    } finally {
+      button.disabled = false;
+    }
+  };
   $("rescan-works").onclick = () => perform({ umo: s.umo, action: "work_rescan" });
   $("toggle-archived").onclick = () => { showArchivedWorks = !showArchivedWorks; workPage = 0; renderWorks(); };
   $("add-text-work").onclick = async () => {

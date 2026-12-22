@@ -357,7 +357,11 @@ async def test_removed_remote_image_is_not_backfilled(dashboard):
 
 
 @pytest.mark.asyncio
-async def test_removed_companion_copy_is_not_resynchronized(dashboard):
+async def test_removed_companion_copy_is_not_readded_by_catalogue_check(dashboard, monkeypatch, tmp_path):
+    from data.plugins.astrbot_plugin_autonomous_companion import companion_library
+
+    monkeypatch.setattr(companion_library.StarTools, "get_data_dir", lambda _: tmp_path)
+    monkeypatch.setattr(companion_library, "_event_for", lambda *args: object())
     page, owner = dashboard
     result = {
         "available": True,
@@ -380,10 +384,16 @@ async def test_removed_companion_copy_is_not_resynchronized(dashboard):
     action = {"umo": ORIGIN, "action": "companion_sync"}
     assert (await page.perform(action))["data"]["synced"] == 1
     state = owner.states[ORIGIN]
-    await page.perform(
-        {"umo": ORIGIN, "action": "work_delete", "id": state["work_library"][0]["id"]}
+    from data.plugins.astrbot_plugin_autonomous_companion.companion_library import (
+        import_companion_works,
     )
-    assert (await page.perform(action))["data"]["synced"] == 0
+    from data.plugins.astrbot_plugin_autonomous_companion.library_management import (
+        remove_work,
+    )
+    await import_companion_works(owner, ORIGIN, ["one"])
+    identifier = state["work_library"][0]["id"]
+    remove_work(state, identifier)
+    assert (await page.perform(action))["data"]["synced"] == 1
     assert state["work_library"] == []
     assert result["works"][0]["content"] == "Test body"
 

@@ -118,6 +118,7 @@ class ReadWorkTool(FunctionTool):
                     "autonomous_save_work",
                     "chapter_compilation",
                     CREATIVE_ARTIFACT_TOOL,
+                    "private_companion_import",
                 }
                 or row.get("kind") not in {"text", "code"}
                 or identifier in removed
@@ -131,7 +132,7 @@ class ReadWorkTool(FunctionTool):
                 try:
                     if row["producer"] == CREATIVE_ARTIFACT_TOOL:
                         resolve_creative_artifact_path(path, origin)
-                    elif path.parent not in {root, root / "drafts"} or path.resolve() != path:
+                    elif path.parent not in {root, root / "drafts", root / "imports"} or path.resolve() != path:
                         continue
                     if not path.is_file() or path.stat().st_nlink > 1 or "inline_content" in row:
                         continue

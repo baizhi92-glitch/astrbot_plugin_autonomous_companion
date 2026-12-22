@@ -979,7 +979,7 @@ class CheckedPerspectiveMemoryBridge:
         return await self._bridge.record_visible_turn(**kwargs)
 
 
-@register("AutonomousCompanion", "local", "我只在乎你：自主心跳与无回复续行", "1.13.34")
+@register("AutonomousCompanion", "local", "爱：我只在乎你：自主心跳与无回复续行", "1.13.34")
 class AutonomousCompanion(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
@@ -6380,9 +6380,9 @@ class AutonomousCompanion(Star):
                 )
             ):
                 req.system_prompt = (req.system_prompt or "") + (
-                    "\n【本机已安装插件的真实信息】用户提到的‘我只在乎你’是当前正在运行的本地插件，"
+                    "\n【本机已安装插件的真实信息】用户提到的‘爱：我只在乎你’是当前正在运行的本地插件，"
                     "不是‘我会永远陪着你’的别称，也不要求已上架插件市场。"
-                    "显示名：我只在乎你；插件目录/metadata name：astrbot_plugin_autonomous_companion；"
+                    "显示名：爱：我只在乎你；插件目录/metadata name：astrbot_plugin_autonomous_companion；"
                     "兼容注册名：AutonomousCompanion；旧显示名：我只会陪着你、自主陪伴心跳。"
                     "入口是 AstrBot 左栏‘我只在乎你’页面，私聊命令 /自主 状态、开启、关闭、预览、立即。"
                     "功能：自主周期与连续行动、计划/项目、成果保存、条件检查、预算、可选陪伴及记忆适配。"
@@ -6921,8 +6921,8 @@ class AutonomousCompanion(Star):
             return
         root = Path(__file__).resolve().parent
         identity = (
-            "\n【本机插件定位，不是网上同名搜索】我只在乎你已作为本地插件加载。"
-            "显示名=我只在乎你；目录名和metadata.name=astrbot_plugin_autonomous_companion；历史注册别名=AutonomousCompanion。"
+            "\n【本机插件定位，不是网上同名搜索】爱：我只在乎你已作为本地插件加载。"
+            "显示名=爱：我只在乎你；目录名和metadata.name=astrbot_plugin_autonomous_companion；历史注册别名=AutonomousCompanion。"
             f"实际绝对目录={root}；元信息文件={root / 'metadata.yaml'}；使用说明={root / 'README.md'}。"
             "中文显示名不是磁盘目录名。需要了解功能先读取本地README或metadata，不要以插件市场或网络未搜到为由说没安装，"
             "也不要混成我会永远陪着你。运行状态不能凭已安装推断。\n"
@@ -7616,7 +7616,7 @@ class AutonomousCompanion(Star):
             state["next_due"] = time.time() + self.interval(state)
             await self.save()
             yield event.plain_result(
-                "已开启我只在乎你：全天自主判断，可沉默；行动后可在短时窗口内自行续行。"
+                "已开启爱：我只在乎你：全天自主判断，可沉默；行动后可在短时窗口内自行续行。"
             )
         elif action == "关闭":
             platforms = {

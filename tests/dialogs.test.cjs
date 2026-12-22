@@ -8,8 +8,9 @@ function harness(){
   const elements=[];
   const document={activeElement:null};
   function element(tag){
-    const node={tag,style:{},children:[],isConnected:true,
-      setAttribute(){},append(...nodes){this.children.push(...nodes);},
+    const attrs={};
+    const node={tag,style:{},children:[],dataset:{},value:"",isConnected:true,
+      setAttribute(name,value){attrs[name]=String(value);},getAttribute(name){return attrs[name]??null;},append(...nodes){this.children.push(...nodes);},
       remove(){this.isConnected=false;},focus(){document.activeElement=this;},click(){this.onclick?.();}};
     elements.push(node);return node;
   }
@@ -27,6 +28,24 @@ test('embedded confirmation uses page controls, confirm resolves true',async()=>
 });
 test('choice cancel returns null and never chooses pause-all',async()=>{
   const h=harness();const pending=h.run('pageChoose("pause",[{label:"all",value:"all"}])');
+  h.elements.find(e=>e.textContent==='取消').click();
+  assert.equal(await pending,null);
+});
+test('multi-choice returns selected works and respects its selection limit',async()=>{
+  const h=harness();
+  const pending=h.run('pageChooseMany("导入作品",[{id:"one",title:"第一篇"},{id:"two",title:"第二篇"}],1)');
+  const choices=h.elements.filter(e=>e.getAttribute?.('role')==='checkbox');
+  assert.equal(choices.length,2);
+  choices[0].click();choices[1].click();
+  assert.equal(choices[0].getAttribute('aria-checked'),'true');
+  assert.equal(choices[1].getAttribute('aria-checked'),'false');
+  h.elements.find(e=>e.textContent==='导入所选').click();
+  assert.deepEqual(JSON.parse(JSON.stringify(await pending)),['one']);
+  assert.equal(h.run('activePageDialogs'),0);
+});
+test('multi-choice can be cancelled without importing',async()=>{
+  const h=harness();
+  const pending=h.run('pageChooseMany("导入作品",[{id:"one",title:"第一篇"}])');
   h.elements.find(e=>e.textContent==='取消').click();
   assert.equal(await pending,null);
 });

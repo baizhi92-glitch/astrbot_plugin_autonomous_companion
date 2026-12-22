@@ -5681,12 +5681,9 @@ async def test_legacy_work_root_is_found_when_persona_name_changes(
 
 
 @pytest.mark.asyncio
-async def test_companion_bookshelf_sync_displays_body_without_changing_host():
+async def test_companion_bookshelf_check_only_lists_works_until_explicit_import():
     from data.plugins.astrbot_plugin_autonomous_companion.companion_library import (
         sync_companion_library,
-    )
-    from data.plugins.astrbot_plugin_autonomous_companion.library import (
-        read_library_text,
     )
 
     plugin, state, event = make_plugin()
@@ -5704,19 +5701,18 @@ async def test_companion_bookshelf_sync_displays_body_without_changing_host():
                 {
                     "id": "novel",
                     "title": "小说",
-                    "content": "真正正文",
                     "status": "finished",
-                    "updated_at": 123,
+                    "revision": 1,
+                    "version_id": "version-1",
                 }
             ],
         }
     )
     assert await sync_companion_library(plugin, event.unified_msg_origin) == 1
-    work = state["work_library"][0]
-    assert work["producer"] == "private_companion"
-    assert read_library_text(state, work["id"]) == "真正正文"
+    assert state.get("work_library", []) == []
+    assert "可手动导入" in state["companion_library_status"]
     await sync_companion_library(plugin, event.unified_msg_origin)
-    assert len(state["work_library"]) == 1
+    assert state.get("work_library", []) == []
 
 
 def test_general_library_indexes_script_image_and_program_bundle(tmp_path):
@@ -6924,37 +6920,34 @@ def test_silent_work_receipts_selection():
 
 
 @pytest.mark.asyncio
-async def test_companion_shelf_import_keeps_full_body_and_deduplicates(monkeypatch):
-    from contextlib import asynccontextmanager
+async def test_companion_shelf_import_keeps_full_body_and_deduplicates(monkeypatch, tmp_path):
+    from data.plugins.astrbot_plugin_autonomous_companion import companion_library
+    from data.plugins.astrbot_plugin_autonomous_companion.library import read_library_text
 
-    try:
-        from data.plugins.astrbot_plugin_private_companion import (
-            external_work_import as importer,
-        )
-    except ModuleNotFoundError:
-        pytest.skip("astrbot_plugin_private_companion 未安装，书架导入测试随之跳过")
-
-    @asynccontextmanager
-    async def authority(_):
-        yield
-
-    monkeypatch.setattr(importer, "story_legacy_async_context", authority)
-    plugin = SimpleNamespace(
-        _data_lock=asyncio.Lock(), data={}, _save_data_sync=lambda **kwargs: None
+    monkeypatch.setattr(companion_library.StarTools, "get_data_dir", lambda _: tmp_path)
+    monkeypatch.setattr(companion_library, "_event_for", lambda *args: object())
+    exported = {
+        "available": True,
+        "works": [{
+            "id": "one", "title": "Story", "work_type": "短篇小说",
+            "content": "complete body", "status": "finished",
+            "revision": 1, "version_id": "version-1",
+        }],
+    }
+    api = SimpleNamespace(export_text_work_library=AsyncMock(return_value=exported))
+    meta = SimpleNamespace(activated=True, root_dir_name="astrbot_plugin_private_companion",
+                           name="PrivateCompanion", star_cls=SimpleNamespace(extension_api=api))
+    state = {"work_library": [], "library_removed": {}}
+    owner = SimpleNamespace(
+        config={"companion_integration": True}, states={"test:FriendMessage:123": state},
+        new_state=dict, running={}, chat_tasks={}, save=AsyncMock(),
+        context=SimpleNamespace(get_all_stars=lambda: [meta]),
     )
-    first = await importer.import_completed_work(
-        plugin, title="Story", content="complete body", source_id="one"
-    )
-    second = await importer.import_completed_work(
-        plugin, title="Story", content="complete body", source_id="one"
-    )
-    assert first["saved"] and second["deduplicated"]
-    assert len(plugin.data["creative_projects"]) == 1
-    assert (
-        plugin.data["creative_projects"][0]["draft_chunks"][0]["text"]
-        == "complete body"
-    )
-    assert plugin.data["creative_projects"][0]["status"] == "finished"
+    first = await companion_library.import_companion_works(owner, "test:FriendMessage:123", ["one"])
+    second = await companion_library.import_companion_works(owner, "test:FriendMessage:123", ["one"])
+    assert first["imported"] == 1 and second["skipped"] == 1
+    assert len(state["work_library"]) == 1
+    assert read_library_text(state, state["work_library"][0]["id"]).endswith("complete body")
 
 
 @pytest.mark.asyncio

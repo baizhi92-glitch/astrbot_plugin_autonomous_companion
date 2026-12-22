@@ -1121,7 +1121,7 @@ async function refresh() {
   refreshing = true;
   try {
     data = await api("GET", "snapshot");
-    if (data.ui_revision && data.ui_revision !== "ui-3.1") notice("网页已更新，但后台仍是旧版接口，请重载「我只在乎你」插件后再刷新。", "bad");
+    if (data.ui_revision && data.ui_revision !== "ui-3.1") notice("网页已更新，但后台仍是旧版接口，请重载「爱：我只在乎你」插件后再刷新。", "bad");
     if (!activePageDialogs) render();
     const updated = $("updated-at");
     if (updated) updated.textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN");
@@ -1176,7 +1176,8 @@ async function perform(body) {
       result.decision ? "预览：" + JSON.stringify(result.decision)
         : body.action === "note_rewrite" ? "已请她重写，原话会保留。"
         : body.action === "companion_sync" ? result.message
-        : body.action === "work_rescan" ? "已检查并补录 " + result.indexed + " 份文本文件。"
+        : body.action === "companion_import_works" ? `已导入 ${result.imported || 0} 份，跳过重复作品 ${result.skipped || 0} 份。`
+        : body.action === "work_rescan" ? "本地补录 " + result.indexed + " 份文本文件；陪伴库有 " + (result.companion_available || 0) + " 份文本作品可导入。"
         : body.action === "now" ? "已安排自主判断，她可以选择行动或沉默。"
         : body.action === "cancel_plan" ? "临时任务已取消，不再恢复。"
         : body.action === "work_restore_version" ? "已恢复为当前草稿。"

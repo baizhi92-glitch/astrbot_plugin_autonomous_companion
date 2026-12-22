@@ -103,6 +103,7 @@ test('catalogue paginates cards, preserves cross-page selection and opens outbox
   assert.equal(chapter.open, true);
   assert.equal(parent.open, true);
   assert.match(node('work-filters').innerHTML, /已选 1 项/);
+  assert.match(node('work-filters').innerHTML, /id="import-companion-works"/);
   node('work-search').value = '故事';
   node('work-search').oninput({ type: 'input' });
   assert.doesNotMatch(host.innerHTML, /作品目录分页/);

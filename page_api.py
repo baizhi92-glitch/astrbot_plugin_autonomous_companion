@@ -20,7 +20,11 @@ from .cancellations import (
     related,
     remember_cancellation,
 )
-from .companion_library import sync_companion_library
+from .companion_library import (
+    import_companion_works,
+    list_companion_works,
+    sync_companion_library,
+)
 from .compiled_work import (
     chapter_identity,
     compile_chapters,
@@ -612,6 +616,21 @@ class CompanionPageAPI:
                 )
             await owner.save()
             return {"status": "ok", "data": {"task": job}}
+        if action == "companion_list_works":
+            works = await asyncio.wait_for(list_companion_works(owner, umo), 25)
+            state["companion_library_status"] = (
+                f"陪伴作品库有 {len(works)} 份可读文本，可手动导入"
+            )
+            await owner.save()
+            return {"status": "ok", "data": {"works": works}}
+        if action == "companion_import_works":
+            result = await asyncio.wait_for(
+                import_companion_works(
+                    owner, umo, body.get("ids"), body.get("versions")
+                ),
+                60,
+            )
+            return {"status": "ok", "data": result}
         if action == "companion_sync":
             count = await asyncio.wait_for(sync_companion_library(owner, umo), 30)
             await owner.save()
@@ -626,9 +645,12 @@ class CompanionPageAPI:
             if umo in owner.running or umo in owner.chat_tasks:
                 raise ValueError("正在执行或整理，请稍后补录")
             count = await discover_text_works(owner, umo)
-            count += await asyncio.wait_for(sync_companion_library(owner, umo), 20)
+            companion_count = await asyncio.wait_for(sync_companion_library(owner, umo), 20)
             await owner.save()
-            return {"status": "ok", "data": {"indexed": count}}
+            return {
+                "status": "ok",
+                "data": {"indexed": count, "companion_available": companion_count},
+            }
         if action == "cancel_plan" or (action == "plan" and body.get("value") == ""):
             owner.revisions[umo] = owner.revisions.get(umo, 0) + 1
             tasks = [

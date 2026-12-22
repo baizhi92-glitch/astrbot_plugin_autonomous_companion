@@ -800,6 +800,16 @@ textarea { min-height: 88px; resize: vertical; line-height: 1.65; }
   background: var(--room-card-solid);
   box-shadow: var(--shadow-float);
 }
+.companion-import-dialog { width: min(680px, 100%); }
+.companion-import-count { margin: 0 0 10px; }
+.companion-import-list { display: grid; gap: 7px; padding: 2px 4px 2px 1px; }
+.companion-import-choice {
+  width: 100%; display: flex; flex-direction: column; align-items: flex-start; gap: 3px;
+  padding: 10px 12px; text-align: left; border: 1px solid var(--room-line-strong);
+  border-radius: var(--radius-sm); background: var(--room-elevated); color: var(--text);
+}
+.companion-import-choice[aria-checked="true"] { border-color: var(--rose); background: var(--rose-soft); }
+.companion-import-choice .hint { font-size: 11px; }
 .dialog-title { font-family: var(--serif); font-size: 17px; font-weight: 700; margin-bottom: 12px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
 .dialog-choice { width: 100%; justify-content: flex-start; text-align: left; }
