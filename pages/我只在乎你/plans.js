@@ -238,7 +238,7 @@ function renderPlans() {
 
             <div class="nb-margin-notes">
               <p>${escapeHTML(s.state.rhythm_reason || "尚未自主调整，使用默认节奏")} · 下次判断 ${timeShort(s.state.next_due)}${s.state.next_due ? "（" + soonText(s.state.next_due) + "）" : ""}</p>
-              <p>${s.state.next_task && s.state.window_end > Date.now() / 1000 ? "续行：" + escapeHTML(s.state.next_task) + " · 窗口至 " + timeText(s.state.window_end) : escapeHTML(s.state.continuation_status || "暂无短时续行安排")}</p>
+              <p>${s.state.window_end > Date.now() / 1000 && (s.state.next_task || s.state.short_followup?.open) ? "续行：" + escapeHTML(s.state.next_task || "稍后再想想") + " · 下次判断：" + timeText(s.state.next_due) + " · 窗口至 " + timeText(s.state.window_end) : escapeHTML(s.state.continuation_status || "暂无短时续行安排")}</p>
               ${s.state.rhythm_ignored_reason ? `<p>最近忽略的调频：${escapeHTML(s.state.rhythm_ignored_reason)}</p>` : ""}
               ${s.state.speak_ignored_reason ? `<p>最近忽略的开口约定：${escapeHTML(s.state.speak_ignored_reason)}</p>` : ""}
               ${(s.state.rhythm_history || []).length ? `<details class="work nb-subcard"><summary><span class="work-kind">历史</span><span class="work-title">最近节奏变化</span><span class="work-meta">${(s.state.rhythm_history || []).length} 条</span></summary><div class="work-detail"><div class="stack tight">${[...(s.state.rhythm_history || [])].reverse().map(item => `<p class="hint">${timeText(item.at)} · ${escapeHTML(item.minutes)} 分钟 · ${escapeHTML(item.reason)}</p>`).join("")}</div></div></details>` : ""}

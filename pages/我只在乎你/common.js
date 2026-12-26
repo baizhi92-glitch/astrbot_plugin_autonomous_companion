@@ -27,6 +27,6 @@ const agoText = value => {
   if (hours < 24) return hours + " 小时前";
   return Math.round(minutes / 1440) + " 天前";
 };
-const labels = { active: "进行中", paused: "已暂停", completed: "已完成", cancelled: "已取消", chat: "聊天", create: "创作", tools: "工具行动", silent: "保持沉默", dispatched: "消息已交给平台", dispatch_attempt: "尝试发送", tool_result: "工具返回" };
+const labels = { active: "进行中", paused: "已暂停", completed: "已完成", cancelled: "已取消", chat: "聊天", create: "创作", tools: "工具行动", wait: "稍后再想", silent: "保持沉默", dispatched: "消息已交给平台", dispatch_attempt: "尝试发送", tool_result: "工具返回" };
 Object.assign(labels, { heartbeat: "周期心跳", continuation: "短时续行", event: "事件触发", speak: "自己约定的开口", running: "执行中", deferred: "已暂缓", blocked: "条件受阻", failed: "执行失败", tool_notice: "工具状态提示", condition_check: "条件检查", service_check: "服务检查", work_saved: "作品保存回执", speak_scheduled: "约定开口时间", speak_due: "到点开口", speak_cancelled: "取消开口约定", speak_dropped: "开口约定已丢弃", speak_ignored: "开口约定已忽略", wish_kept: "记下想说的话", wish_spoken: "这句话说出来了", wish_cleared: "放下想说的话", wish_faded: "念头淡了" });
 Object.assign(labels, { morning_report: "早上讲一遍昨晚", quiet_draft_sent: "安静时段的草稿发出去了", quiet_draft_dropped: "安静时段的草稿没发", quiet_draft_expired: "安静时段的草稿过期了" });

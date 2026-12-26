@@ -734,7 +734,7 @@ function renderActivity() {
     const act = String(item.action || "");
     if (activityFilter === "speak") return /^(speak|wish)_|chat|dispatched/.test(act);
     if (activityFilter === "work") return /create|tool|work_saved/.test(act);
-    if (activityFilter === "silent") return /silent|deferred|blocked|failed/.test(act);
+    if (activityFilter === "silent") return /silent|wait|deferred|blocked|failed/.test(act);
     return true;
   });
   const turn = session.state.last_turn || {};

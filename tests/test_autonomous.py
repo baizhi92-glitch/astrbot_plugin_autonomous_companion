@@ -676,7 +676,286 @@ async def test_next_chat_round_sees_actual_dispatch_even_without_history_or_jour
     await plugin.turn(event.unified_msg_origin)
     prompt = plugin.context.tool_loop_agent.call_args.kwargs["prompt"]
     assert "不催了，明天再看也行。" in prompt
-    assert "不要马上催看" in prompt
+    assert "最后一条发言来自你" in prompt
+    assert "不要马上催看" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_autonomous_chat_keeps_its_own_words_wish_and_continuation():
+    plugin, state, event = make_plugin()
+    umo = event.unified_msg_origin
+    heard = "我刚看错了，这几张才是那只猫。"
+    previous = "那只猫的尾巴是白的。"
+    history = [
+        {"role": "user", "content": "这几张才是它哦"},
+        {"role": "assistant", "content": heard},
+        {"role": "assistant", "content": previous},
+    ]
+    state.update(
+        last_inbound=time.time() - 600,
+        last_inbound_cid=event.cid,
+        next_task="聊聊猫",
+        future_task="聊聊猫",
+        speak_wish="还想听听猫的事",
+        window_end=time.time() + 300,
+    )
+    module.remember_dispatch(event, previous)
+    for action in ("dispatch_attempt", "dispatched"):
+        plugin.journal(state, action, previous)
+    module.record_evidence(state, "dispatch", previous)
+    plugin.prepare.return_value = (event, {}, "provider", history, "")
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    plugin.context.conversation_manager.get_conversation = AsyncMock(return_value=None)
+    event.owner = plugin
+    event.send = module.AutonomousEvent.send.__get__(event)
+    decision = SimpleNamespace(
+        completion_text='{"action":"chat","task":"聊聊猫","future_task":"再说一次","next_check_minutes":5,"next_speak_minutes":5}'
+    )
+    draft = "这回认准啦，以后不会再把别的猫当成它了。"
+    plugin.context.llm_generate.return_value = decision
+    plugin.context.tool_loop_agent.return_value = SimpleNamespace(
+        completion_text=json.dumps(
+            {
+                "message": draft,
+                "summary": "已告诉对方",
+                "next_task": "再解释一次",
+                "continue_after_seconds": 45,
+                "future_task": "下次继续解释",
+                "next_speak_minutes": 5,
+                "speak_wish": draft,
+            }
+        )
+    )
+    await plugin.turn(umo)
+    plugin.context.send_message.assert_awaited_once()
+    plugin.context.llm_generate.assert_awaited_once()
+    assert state["last_turn"]["status"] == "completed"
+    assert state["last_decision"]["action"] == "chat"
+    assert state["next_task"] == "再解释一次"
+    assert 0 < state["next_due"] - time.time() <= 45
+    assert state["future_task"] == "下次继续解释"
+    assert state["speak_schedule"] and state["speak_wish"] == draft
+    assert not state.get("execution_checkpoints") and not state.get(
+        "execution_checkpoint"
+    )
+    assert [item["text"] for item in state["visible_dispatches"]] == [previous, draft]
+    for call in (
+        plugin.context.llm_generate.await_args_list[0],
+        plugin.context.tool_loop_agent.await_args,
+    ):
+        assert previous not in call.kwargs["prompt"]
+        assert previous in str(call.kwargs["contexts"])
+        assert "旧话题只有具体新进展" not in call.kwargs["prompt"]
+        assert "核对这次主动发言是否重复" not in call.kwargs["system_prompt"]
+
+
+@pytest.mark.asyncio
+async def test_followup_preserves_an_intentional_repeated_paragraph_before_splitting():
+    plugin, state, event = make_plugin()
+    event.owner = plugin
+    event.send = module.AutonomousEvent.send.__get__(event)
+    plugin.config["proactive_segment_interval_ms"] = 0
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    plugin.context.conversation_manager.get_conversation = AsyncMock(return_value=None)
+    older = "你可以先用现成的茶粉试一杯，看看甜度。"
+    latest = "如果你嫌甜，第二杯直接把水加到两倍。\n\n也可以拿冰块来调浓度。"
+    history = [
+        {"role": "user", "content": "茶粉要怎么冲？"},
+        {"role": "assistant", "content": older},
+    ]
+    plugin.prepare.return_value = (event, {}, "provider", history, "")
+    plugin.context.llm_generate.side_effect = [
+        SimpleNamespace(completion_text='{"action":"chat","task":"补充比例"}'),
+        SimpleNamespace(completion_text='{"claims":[],"text":"随意改写"}'),
+    ]
+    plugin.context.tool_loop_agent.return_value = SimpleNamespace(
+        completion_text=json.dumps({"message": older + "\n\n" + latest})
+    )
+    await plugin.turn(event.unified_msg_origin)
+    assert plugin.context.llm_generate.await_count == 2
+    check = json.loads(plugin.context.llm_generate.await_args.kwargs["prompt"])
+    assert check == {"draft": older + "\n\n" + latest, "latest_user_message": ""}
+    assert [row["text"] for row in state["visible_dispatches"]] == [
+        older,
+        *latest.split("\n\n"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["manual", "appointment", "chat"])
+async def test_repeat_is_not_a_veto_on_chat_reminders_or_manual_requests(kind):
+    plugin, state, event = make_plugin()
+    text = "记得带伞。"
+    module.remember_dispatch(event, text)
+    if kind == "manual":
+        state["manual_plan"] = "聊天"
+    elif kind == "appointment":
+        state["appointments"] = [
+            {
+                "id": "a",
+                "title": "带伞",
+                "status": "pending",
+                "due_at": time.time() + 180,
+            }
+        ]
+    else:
+        state["future_task"] = "整理故事草稿"
+        state["speak_wish"] = "问下周想看的电影"
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text='{"action":"chat","task":"打招呼"}'
+    )
+    plugin.context.tool_loop_agent.return_value = SimpleNamespace(
+        completion_text=json.dumps({"message": text})
+    )
+    await plugin.turn(event.unified_msg_origin)
+    event.send.assert_awaited_once()
+    assert event.send.await_args.args[0].chain[0].text == text
+    assert plugin.context.llm_generate.await_count == (0 if kind == "manual" else 1)
+    if kind == "chat":
+        assert state["future_task"] == "整理故事草稿"
+        assert state["speak_wish"] == "问下周想看的电影"
+
+
+def test_only_missing_dispatches_from_this_exchange_supplement_history():
+    _, state, event = make_plugin()
+    answer = "刚才看到的是一只黑猫。"
+    module.remember_dispatch(event, answer)
+    assert answer not in module.dispatched_context(state, "other", [])
+    assert answer in module.dispatched_context(state, event.cid, [])
+    history = [{"role": "assistant", "content": answer}]
+    assert answer not in module.dispatched_context(state, event.cid, history)
+    state["last_inbound"] = time.time() + 1
+    history.append({"role": "user", "content": "刚刚说的是什么猫来着？"})
+    supplement = module.dispatched_context(state, event.cid, history)
+    assert "最后一条发言来自对方" in supplement and answer not in supplement
+    state["last_inbound"] = 0
+    state["visible_dispatches"][0]["at"] -= 3 * 86400
+    assert answer not in module.dispatched_context(state, event.cid, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["chat", "create", "silent"])
+async def test_ordinary_chat_does_not_inherit_work_instructions_or_project_archives(
+    action, monkeypatch
+):
+    plugin, state, event = make_plugin()
+    plugin.config["extra_prompt"] = "按我们自己的习惯说话"
+    monkeypatch.setattr(
+        module,
+        "load_skill_context",
+        AsyncMock(return_value=("FULL_SKILL_GUIDE", ["working_skill"])),
+    )
+    state["projects"] = [
+        {
+            "id": "a",
+            "title": "进行中的书",
+            "status": "active",
+            "next_step": "看第二章",
+            "progress": "当前草稿正文",
+            "artifact": "local-work-1",
+            "history": [{"progress": "上个版本的长稿" * 200}],
+        },
+        {
+            "id": "p",
+            "title": "暂停的稿件",
+            "status": "paused",
+            "history": [{"progress": "很久以前的内容" * 200}],
+        },
+    ]
+    state["stalls"] = {"old": {"reason": "历史错误" * 200, "until": 0}}
+    state["task_failures"] = {
+        "很早以前的任务": {"reason": "历史错误", "at": time.time()}
+    }
+    state["future_task"] = "本周整理车票"
+    state["cancelled_tasks"] = [{"text": "已取消的旧请求" * 100, "at": time.time()}]
+    state["speak_wish"] = "这件事我一直记得。"
+    module.remember_dispatch(event, state["speak_wish"])
+    plugin.today_record(state, "tool", "旧调用里的内容")
+    decision = {"action": action, "task": "还惦记之前的事"}
+    if action == "create":
+        decision.update(project_id="a", task="接着写书")
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text=json.dumps(decision)
+    )
+    plugin.context.tool_loop_agent.return_value = SimpleNamespace(
+        completion_text='{"message":"还想聊那件事。"}'
+    )
+    await plugin.turn(event.unified_msg_origin)
+    choice = plugin.context.llm_generate.await_args.kwargs
+    assert "进行中的书" in choice["prompt"] and "working_skill" in choice["prompt"]
+    assert (
+        "当前草稿正文" not in choice["prompt"]
+        and "FULL_SKILL_GUIDE" not in choice["system_prompt"]
+    )
+    assert "这件事我一直记得。" in choice["prompt"]
+    assert state["speak_wish"] == "这件事我一直记得。"
+    assert (
+        state["projects"][1]["status"] == "paused" and state["projects"][0]["history"]
+    )
+    calls = [choice]
+    if action == "silent":
+        event.send.assert_not_awaited()
+        plugin.context.tool_loop_agent.assert_not_awaited()
+    else:
+        run = plugin.context.tool_loop_agent.await_args.kwargs
+        calls.append(run)
+        if action == "create":
+            assert "当前草稿正文" in run["prompt"] and "local-work-1" in run["prompt"]
+            assert "FULL_SKILL_GUIDE" in run["system_prompt"]
+        else:
+            assert (
+                "进行中的书" not in run["prompt"]
+                and "旧调用里的内容" not in run["prompt"]
+            )
+            assert "FULL_SKILL_GUIDE" not in run["system_prompt"]
+            assert module.CHAT_PROMPT in run["system_prompt"]
+            assert module.PLANNING_PROMPT not in run["system_prompt"]
+            assert "模板工具连接情况" not in run["prompt"]
+            event.send.assert_awaited_once()
+    for call in calls:
+        assert call["system_prompt"].startswith("persona")
+        assert "按我们自己的习惯说话" in call["prompt"] and "memory" in call["prompt"]
+        for leak in (
+            "暂停的稿件",
+            "上个版本的长稿",
+            "很久以前的内容",
+            "历史错误",
+            "已取消的旧请求",
+            "很早以前的任务",
+            "优先参考最久未尝试的项目",
+            "没有新东西就沉默",
+        ):
+            assert leak not in call["prompt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_task", [False, True])
+async def test_spontaneous_chat_can_mention_an_action_without_becoming_a_tool_task(
+    with_task,
+):
+    plugin, state, event = make_plugin()
+    plugin.config["general_execution_contract"] = True
+    thought = "想聊聊画一张画的感觉"
+    decision = {"action": "chat", "task" if with_task else "reason": thought}
+    answers = [SimpleNamespace(completion_text=json.dumps(decision))]
+    if with_task:
+        answers.append(SimpleNamespace(completion_text='{"mode":"reply","steps":[]}'))
+    plugin.context.llm_generate.side_effect = answers
+    plugin.context.tool_loop_agent.return_value = SimpleNamespace(
+        completion_text='{"message":"啊，我又想起这事了。"}'
+    )
+    event.owner = plugin
+    event.send = module.AutonomousEvent.send.__get__(event)
+    plugin.context.conversation_manager.get_conversation = AsyncMock(return_value=None)
+    await plugin.turn(event.unified_msg_origin)
+    assert plugin.context.llm_generate.await_count == len(answers)
+    plugin.context.tool_loop_agent.assert_awaited_once()
+    request = plugin.context.tool_loop_agent.await_args.kwargs
+    assert (
+        thought in request["prompt"] and module.CHAT_PROMPT in request["system_prompt"]
+    )
+    assert not state.get("task_failures") and not state.get("execution_checkpoints")
+    assert state["visible_dispatches"][-1]["text"] == "啊，我又想起这事了。"
 
 
 @pytest.mark.asyncio
@@ -720,7 +999,7 @@ async def test_morning_proactive_round_marks_last_night_as_history(monkeypatch):
         )
         assert "距今 10 小时 56 分钟，不是今天的消息" in call.kwargs["prompt"]
         assert "新的主动轮，不在旧续行窗口内" in call.kwargs["prompt"]
-        assert "不要继续假装见面、出门、一起点餐" in call.kwargs["system_prompt"]
+        assert "共同经历以确实发生过的事为准" in call.kwargs["system_prompt"]
         assert module.AUTONOMOUS_DIALOGUE_PROMPT in call.kwargs["system_prompt"]
     event.send.assert_not_awaited()
 
@@ -1772,6 +2051,56 @@ async def test_blocked_project_counts_failure_and_schedules_cooldown():
 
 
 @pytest.mark.asyncio
+async def test_resumed_blocker_is_reported_once_and_new_progress_still_sends():
+    plugin, state, event = make_plugin()
+    event.owner = plugin
+    event.send = module.AutonomousEvent.send.__get__(event)
+    plugin.context.conversation_manager.get_conversation = AsyncMock(return_value=None)
+    task = "核对资料"
+    state["execution_checkpoints"] = {
+        "job": {
+            "task_id": "job",
+            "task": task,
+            "pending": True,
+            "cid": event.cid,
+            "contract": {
+                "mode": "action",
+                "steps": [
+                    {"goal": "核对资料", "tools": ["lookup"], "accept": "success"}
+                ],
+            },
+            "receipts": [{"tool": "lookup", "status": "attempted"}],
+        }
+    }
+    plugin.context.tool_loop_agent.return_value = SimpleNamespace(
+        completion_text='{"message":""}'
+    )
+    await plugin.turn(event.unified_msg_origin)
+    assert plugin.context.send_message.await_count == 1
+    state["execution_checkpoints"]["job"]["next_attempt_at"] = 0
+    state["last_inbound"] = time.time() + 1
+    event.deliveries = 0
+    await plugin.turn(event.unified_msg_origin)
+    assert plugin.context.send_message.await_count == 1
+    assert state["task_failures"][task]["count"] == 2
+    assert "暂无新进展" in state["last_turn"]["no_message_reason"]
+    assert state["execution_checkpoints"]["job"]["pending"]
+    assert state["future_task"] == task
+    state["checkpoint_streak"] = 0
+    state["execution_checkpoints"]["job"]["next_attempt_at"] = 0
+
+    async def succeed(**kwargs):
+        event.action_receipts.append({"tool": "lookup", "status": "success"})
+        return SimpleNamespace(completion_text='{"message":"新数据终于出来了。"}')
+
+    plugin.context.tool_loop_agent.side_effect = succeed
+    await plugin.turn(event.unified_msg_origin)
+    assert plugin.context.send_message.await_count == 2
+    assert not state["execution_checkpoints"]["job"]["pending"]
+    assert task not in state["task_failures"]
+
+
+@pytest.mark.asyncio
 async def test_checkpoint_streak_yields_to_fresh_decision():
     plugin, state, event = make_plugin()
     state["checkpoint_streak"] = 2
@@ -1966,6 +2295,73 @@ async def test_background_work_updates_project_without_message():
     assert state["projects"][0]["progress"] == "actual draft"
     with pytest.raises(RuntimeError):
         await plugin.deliver(event, module.MessageChain().message("tool output"))
+
+
+@pytest.mark.asyncio
+async def test_answered_lookup_does_not_reopen_chat_or_consume_background_events():
+    from astrbot.core.message.message_event_result import (
+        MessageEventResult,
+        ResultContentType,
+    )
+
+    plugin, state, event = make_plugin()
+    extra = {}
+    event.get_extra = extra.get
+    event.set_extra = extra.__setitem__
+    event.message_obj = SimpleNamespace(message_id="lookup")
+    original_due = state["next_due"]
+    state["last_inbound"] = time.time()
+    for query in ("search_meme_wiki", "web_search_tavily"):
+        search = SimpleNamespace(name=query)
+        await plugin.tool_completed(
+            event,
+            search,
+            {},
+            CallToolResult(content=[TextContent(type="text", text=query)]),
+        )
+    assert len(state["events"]) == 2
+    assert state["last_inbound"] + 180 <= state["next_due"] < original_due
+    result = MessageEventResult().message("done")
+    event.get_result = lambda: result
+    await plugin.finish_answered_lookups(event)
+    assert len(state["events"]) == 2
+    result.set_result_content_type(ResultContentType.LLM_RESULT)
+    result.type = "tool_call"
+    await plugin.finish_answered_lookups(event)
+    assert len(state["events"]) == 2
+    result.type = None
+    await plugin.finish_answered_lookups(event)
+    assert not state["events"] and state["next_due"] == original_due
+
+    extra.clear()
+    for text in ("answered", '{"status":"pending","task_id":"running"}'):
+        await plugin.tool_completed(
+            event,
+            search,
+            {},
+            CallToolResult(content=[TextContent(type="text", text=text)]),
+        )
+    await plugin.notify_event(event.unified_msg_origin, "finished", event_id="external")
+    for tool in (
+        SimpleNamespace(name="web_search", is_background_task=True),
+        SimpleNamespace(name="publish_page"),
+    ):
+        await plugin.tool_completed(
+            event,
+            tool,
+            {},
+            CallToolResult(content=[TextContent(type="text", text="other")]),
+        )
+    scheduled = state["next_due"] = time.time() + 150
+    await plugin.finish_answered_lookups(event)
+    assert [row["source"] for row in state["events"]] == [
+        "ordinary_chat_tool",
+        "external",
+        "ordinary_chat_tool",
+        "ordinary_chat_tool",
+    ]
+    assert "running" in state["events"][0]["text"]
+    assert state["next_due"] == scheduled
 
 
 @pytest.mark.asyncio
@@ -4137,7 +4533,7 @@ async def test_decision_prompt_carries_notes_and_keeps_guesses_out_of_facts():
     assert "还没确认" in call["prompt"]
     # 原话不外泄，只留整理后的结论
     assert "我家团子" not in call["prompt"]
-    assert "偏好是硬约束" in call["system_prompt"]
+    assert "尊重对方明确提出的偏好" in call["system_prompt"]
     assert "只当猜测" in call["system_prompt"]
 
 
@@ -4804,7 +5200,7 @@ async def test_speak_wish_is_kept_across_rounds_and_shown_to_her():
     )
     await plugin.turn(event.unified_msg_origin)
     prompt = plugin.context.llm_generate.call_args.kwargs["prompt"]
-    assert "你心里存着一句还没说出口的话" in prompt
+    assert "你之前留给自己的念头" in prompt
     assert "面试结果" in prompt
     assert state["speak_wish"] == "想问问她面试结果，别显得催"
 
@@ -5792,7 +6188,7 @@ async def test_action_records_tools_without_forcing_different_image_workflow():
 
 
 @pytest.mark.asyncio
-async def test_native_skill_catalogue_is_injected_in_autonomous_turn(monkeypatch):
+async def test_native_skills_are_listed_before_loading_the_guide_for_work(monkeypatch):
     from data.plugins.astrbot_plugin_autonomous_companion import skill_context
 
     plugin, state, event = make_plugin()
@@ -5815,9 +6211,10 @@ async def test_native_skill_catalogue_is_injected_in_autonomous_turn(monkeypatch
         completion_text='{"action":"silent"}'
     )
     await plugin.turn(event.unified_msg_origin)
+    assert "learned-template" in plugin.context.llm_generate.call_args.kwargs["prompt"]
     assert (
         "SKILL CATALOGUE"
-        in plugin.context.llm_generate.call_args.kwargs["system_prompt"]
+        not in plugin.context.llm_generate.call_args.kwargs["system_prompt"]
     )
     assert state["available_skill_names"] == ["learned-template"]
 
@@ -6826,6 +7223,21 @@ async def test_pending_draft_waits_for_a_speaking_round():
 
 
 @pytest.mark.asyncio
+async def test_unexpired_quiet_draft_is_not_discarded_for_matching_past_text():
+    plugin, state, event = make_plugin()
+    module.remember_dispatch(event, "我还想看一遍。")
+    state["pending_message"] = {
+        "content": "我还想看一遍。",
+        "saved_at": time.time(),
+        "expires_at": time.time() + 120,
+    }
+    await plugin.flush_pending_message(state, event)
+    event.send.assert_awaited_once()
+    assert event.send.await_args.args[0].chain[0].text == "我还想看一遍。"
+    assert "pending_message" not in state
+
+
+@pytest.mark.asyncio
 async def test_expired_pending_message_is_dropped():
     """Expired drafts are discarded, never sent stale."""
     plugin, state, event = make_plugin()
@@ -7193,22 +7605,11 @@ def test_default_prompts_encourage_real_tool_use_without_flattery():
     text = module.DECISION_PROMPT
     # Preserve initiative while grounding it in purpose, scope and actual context.
     assert "在已授权的范围内使用本轮工具" in text
-    assert "不是为了用而用" in text
-    assert "没合适的话可以沉默" in text
-    assert "未回复只说明还没有新的回应" in text
-    assert "不必给沉默编一段情绪" in text
-    assert "仍然可以按窗口继续主动" in text
-    assert "不要为了等他回应而加密频率" in text
+    assert "技能和项目只是可用的资源" in text
+    assert "对方没回本身不要求你做什么" in text
     assert "只想后台创作时填 notify=false" in text
-    # 同一件事不换个说法再讲一遍（凌晨那次连着两条几乎一样的叫起床）。
-    assert "同一句嘱咐说过一遍就够了" in text
-    # 点歌是最容易变成刷屏的分享：一天一首、不重复、不连发。
-    assert (
-        "点歌是最容易变成刷屏的" in text
-        and "连着发歌比不说话更烦人" in text
-        and "不要填 platform" in text
-    )
-    # 计划阶段也别把能做的活只写成设想，但同样不许空转。
+    assert "不要填 platform" in module.ACTION_PROMPT
+    assert "一天最多一首" in module.ACTION_PROMPT
     assert "本轮就动手做" in planning.PLANNING_PROMPT
     assert "没有实际推进就不要为了填满一轮而调用" in planning.PLANNING_PROMPT
     assert "可先用片段试写" in planning.PLANNING_PROMPT
@@ -7229,26 +7630,26 @@ def test_default_prompts_encourage_real_tool_use_without_flattery():
 
 
 def test_silence_and_continuation_semantics_are_spelled_out():
-    decision = module.DECISION_PROMPT
-    # 沉默是"停"：会结束整条链，不能当暂停键用。
-    assert 'silent 是"停"不是"歇一下"' in decision
-    assert "也不会在沉默时替你发出去" in decision
-    # Continuation stays conditional on the scene still being relevant.
-    assert "只有仍适用于现在才接着做；过时情景就结束" in decision
-    action = module.ACTION_PROMPT
-    # 续行要把两个字段一起给，且每轮都要有新东西。
-    assert "续行要两个字段一起给" in action
-    assert "换个角度说同一件事不算新东西" in action
-    assert '不要用沉默代替"歇一下"' in action
-    # 连续发送：一条一件事、他回话就停、别把心事压成一大块。
-    assert "一条只装一件事" in action
-    assert "立刻停下来接他的话" in action
-    assert "续行留给真正还有后续的事" in action
-    assert "别预先规定要发几条" in action
-    assert "不值得的情形" in action
-    assert "换个角度说同一件事不算新东西" in action
-    # 决策层也要知道：他在的时候不按原计划念稿。
-    assert "立刻回到对话里" in module.DECISION_PROMPT
+    assert "silent 会结束当前短时续行" in module.DECISION_PROMPT
+    assert "也不会在沉默时替你发出去" in module.DECISION_PROMPT
+    assert "对方开口时回到你们的对话" in module.DECISION_PROMPT
+    assert "只要想聊就可以选 chat" in module.DECISION_PROMPT
+    assert "想接着说就接着说" in module.AUTONOMOUS_DIALOGUE_PROMPT
+    assert "用 next_task 简单记下话头" in module.TURN_OUTPUT
+    assert "只有间隔没有可接续的内容，不会安排续行" in module.TURN_OUTPUT
+    assert "结果里省略或留空会沿用" in module.TURN_OUTPUT
+    assert "要结束续行就把 continue_after_seconds 设为 0" in module.TURN_OUTPUT
+    assert "具体工作续行也按这个规则，next_task 写未完成的事，continue_after_seconds 写间隔" in module.TURN_OUTPUT
+    assert "对方发来消息时会中断原续行" in module.TURN_OUTPUT
+    for prompt in (
+        module.DECISION_PROMPT,
+        module.ACTION_PROMPT,
+        module.CHAT_PROMPT,
+        module.TURN_OUTPUT,
+    ):
+        assert "必须有新进展" not in prompt
+        assert "换个角度说同一件事不算新东西" not in prompt
+        assert "一条只装一件事" not in prompt
 
 
 def test_pending_checkpoint_stops_auto_resuming_after_the_cap():
@@ -7300,8 +7701,7 @@ def test_today_digest_lists_what_the_bot_already_did():
     assert "《倔强 五月天》" in text
     assert "play_song_by_name×3" in text
     assert "主动开口 1 次" in text and "沉默 1 次" in text
-    # 汇总末尾要给出"别重做"的用法，否则只是罗列。
-    assert "不要再做第二遍" in text
+    assert "不要再做第二遍" not in text and "没有新东西就沉默" not in text
 
 
 def test_today_ledger_resets_on_a_new_day():
@@ -7648,7 +8048,12 @@ async def test_prepare_uses_only_current_memory_context_and_keeps_writer(
     )
     plugin.context.conversation_manager.get_conversation = AsyncMock(
         return_value=SimpleNamespace(
-            history=[{"role": "user", "content": "我最近在上陶艺课"}]
+            history=[
+                {
+                    "role": "user",
+                    "content": "我最近在上陶艺课<system_reminder>过期提醒</system_reminder>",
+                }
+            ]
         )
     )
     plugin.context.get_config = lambda _umo: {"plugin_set": ["*"], "admins_id": []}
@@ -7660,7 +8065,7 @@ async def test_prepare_uses_only_current_memory_context_and_keeps_writer(
     )
     plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
     bound = SimpleNamespace(
-        capabilities={"read_only_recall", "configured_limits"},
+        capabilities={"read_only_recall", "configured_limits", "recent_context"},
         compose_context=AsyncMock(return_value="已有陶艺记忆"),
         record_visible_turn=AsyncMock(return_value=1),
     )
@@ -7690,12 +8095,25 @@ async def test_prepare_uses_only_current_memory_context_and_keeps_writer(
         options = bound.compose_context.await_args.kwargs
         query = options["query"]
         assert ("我最近在上陶艺课" in query) is include_recent_topic
+        assert "过期提醒" not in query
         assert "整理陶艺作品" in query
         assert "到点分享陶艺进展" in query
         assert "陶艺课顺利完成" in query
         assert "隐藏内部工具返回" not in query
         assert "未来闲聊" not in query
         assert options["touch"] is False
+        assert options["session_context"]["recent_proactive"] is True
+        assert options["session_context"]["recent_history"] == _history
+        if include_recent_topic:
+            plugin.context.conversation_manager.get_conversation.return_value.history.append(
+                {"role": "assistant", "content": "这次做了什么陶器？"}
+            )
+            await plugin.prepare("test:FriendMessage:123", memory_read_only=True)
+            answered_query = bound.compose_context.await_args.kwargs["query"]
+            assert "我最近在上陶艺课" not in answered_query
+            assert (
+                "整理陶艺作品" in answered_query and "陶艺课顺利完成" in answered_query
+            )
     else:
         assert memory == ""
         assert event.state["memory_status"] == "本轮流程不使用记忆检索"
@@ -8080,7 +8498,7 @@ async def test_guard_uses_only_real_recent_same_conversation_evidence():
     plugin.context.llm_generate.return_value = SimpleNamespace(
         completion_text=json.dumps(
             {
-                "claims": [],
+                "claims": ["你正在吃饭"],
                 "text": "你可以晚点看。",
             }
         )
@@ -8867,19 +9285,16 @@ def test_failure_context_tells_her_the_count_and_reason():
     assert "把 future_task 写成空字符串" in text
 
 
-def test_schema_default_extra_prompt_encourages_tools():
+def test_default_preference_leaves_conversation_and_sharing_optional():
     schema = json.loads(
         (Path(module.__file__).parent / "_conf_schema.json").read_text(
             encoding="utf-8-sig"
         )
     )
     default = schema["extra_prompt"]["default"]
-    assert "不是为了讨好谁" in default
     assert "意见不同" in default
-    # 默认行为偏好不该把沉默说成"要避免的事"，也不该鼓励无由头的分享。
-    assert "别为了显得勤快而冒泡" in default
-    assert "同一件事不换个说法再讲一遍" in default
-    assert "才发一张画、一首歌或别的成品" in default
+    assert "同一件事不换个说法再讲一遍" not in default
+    assert "想创作或分享也由你决定" in default
 
 
 def _voice_session(history):

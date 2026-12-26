@@ -1,0 +1,333 @@
+"""Keep a small, per-conversation sense of time and optional character continuity."""
+
+import json
+import math
+from datetime import datetime
+
+DAY = 86400
+PAUSE = 30 * 60
+PERSONAL_FIELDS = {
+    "feeling": ("心情", 3 * DAY),
+    "interest": ("在意的想法", 14 * DAY),
+}
+
+
+def _stamp(value, now):
+    try:
+        at = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return at if 0 < at <= now and math.isfinite(at) else 0
+
+
+def _duration(seconds):
+    days, minutes = divmod(int(seconds // 60), 1440)
+    hours, minutes = divmod(minutes, 60)
+    return (
+        " ".join(
+            f"{n} {unit}"
+            for n, unit in ((days, "天"), (hours, "小时"), (minutes, "分钟"))
+            if n
+        )
+        or "不到 1 分钟"
+    )
+
+
+def _rhythm(state, cid):
+    row = state.get("contact_rhythm")
+    if cid and isinstance(row, dict) and row.get("cid") == cid:
+        return row
+    return {}
+
+
+def last_input(state, cid, now):
+    """Get the last known conversational input without crossing conversation IDs.
+
+    Args:
+        state: Target state, possibly predating contact tracking.
+        cid: Current conversation ID.
+        now: Current Unix timestamp.
+
+    Returns:
+        Unix timestamp, or zero for unknown, future or unrelated input.
+    """
+    row = _rhythm(state, cid)
+    if "inbound" in row:
+        return _stamp(row["inbound"], now)
+    if cid and state.get("last_inbound_cid") not in (None, "", cid):
+        return 0
+    if (
+        cid
+        and not state.get("last_inbound_cid")
+        and state.get("contact_rhythm")
+        and not row
+    ):
+        return 0
+    return _stamp(state.get("last_inbound"), now)
+
+
+def _samples(row, now):
+    samples = row.get("gaps")
+    if not isinstance(samples, list):
+        return []
+    return [
+        pair
+        for pair in samples[-24:]
+        if isinstance(pair, (list, tuple))
+        and len(pair) == 2
+        and _stamp(pair[0], now) >= max(1, now - 30 * DAY)
+        and PAUSE <= _stamp(pair[1], now) <= 30 * DAY
+    ]
+
+
+def _comparison(samples, gap):
+    if gap < PAUSE or len(samples) < 6:
+        return ""
+    longer = sum(float(length) >= gap for _, length in samples)
+    return (
+        f"此前 {len(samples)} 次对方发言相隔半小时以上，其中 {longer} 次至少有这么久。"
+    )
+
+
+def note_input(state, cid, now, *, previous=None):
+    """Capture the preceding gap before resetting counts for a real chat message.
+
+    Args:
+        state: One private target's state.
+        cid: Conversation receiving this message.
+        now: Ingress timestamp in Unix seconds.
+        previous: Inbound timing before the asynchronous conversation lookup.
+    """
+    if not cid:
+        return
+    row = _rhythm(state, cid)
+    before = last_input(previous if previous is not None else state, cid, now)
+    gap = now - before if before else 0
+    samples = _samples(row, now)
+    # A burst of short messages can precede a single ordinary response.
+    if gap >= PAUSE or row.get("contacts"):
+        row["return"] = {
+            "before": before,
+            "at": now,
+            "contacts": row.get("contacts", 0),
+            "partial": not row.get("complete"),
+            "last": row.get("proactive", 0),
+            "comparison": _comparison(samples, gap),
+        }
+    if PAUSE <= gap <= 30 * DAY:
+        samples.append([now, gap])
+    row.update(
+        cid=cid, inbound=now, contacts=0, window=None, complete=True, gaps=samples[-24:]
+    )
+    state["contact_rhythm"] = row
+
+
+def note_output(state, cid, now, *, window=None, ordinary=False):
+    """Record a visible send. Segments and short follow-ups share one contact.
+
+    Args:
+        state: Target state after a successful platform submission.
+        cid: Conversation to which this message was sent.
+        now: Submission timestamp in Unix seconds.
+        window: Stable ID of an autonomous window, absent for other sends.
+        ordinary: Whether this is a normal reply to a real user message.
+    """
+    if not cid:
+        return
+    row = _rhythm(state, cid)
+    row.update(cid=cid, sent=now)
+    if ordinary:
+        row["reply"] = now
+        row.pop("return", None)
+    if window:
+        if row.get("window") != window:
+            count = row.get("contacts", 0)
+            if type(count) is not int or count < 0:
+                count = 0
+                row["complete"] = False
+            row["contacts"] = count + 1
+        row.update(window=window, proactive=now)
+    state["contact_rhythm"] = row
+
+
+def contact_context(state, cid, now, *, returning=False):
+    """Render measured timing only, never interpreting a silence as a read receipt.
+
+    Args:
+        state: Target state.
+        cid: Current conversation ID.
+        now: Local datetime used for both relative and absolute timestamps.
+        returning: Use the gap preceding the newest user message for its reply.
+
+    Returns:
+        A short plain-text prompt fragment or an empty string.
+    """
+    row = _rhythm(state, cid)
+    stamp = now.timestamp()
+    if returning:
+        prior = row.get("return")
+        if not isinstance(prior, dict) or not (at := _stamp(prior.get("at"), stamp)):
+            return ""
+        before = _stamp(prior.get("before"), at)
+        last = _stamp(prior.get("last"), at)
+        count = prior.get("contacts", 0)
+        parts = []
+        if before:
+            parts.append(f"对方这次和上次发言相隔 {_duration(at - before)}。")
+        if count and last:
+            qualifier = "至少" if prior.get("partial") else ""
+            parts.append(
+                f"在这之前你主动联系过{qualifier} {count} 次。你最后一次主动联系和这次来信相隔 {_duration(at - last)}。"
+            )
+        parts.append(prior.get("comparison", ""))
+        return "【对方已经开口】" + "".join(parts) + "\n" if any(parts) else ""
+
+    since = last_input(state, cid, stamp)
+    sent = _stamp(row.get("sent"), stamp)
+    reply = _stamp(row.get("reply"), stamp)
+    proactive = _stamp(row.get("proactive"), stamp)
+    latest_label = (
+        "你上次主动联系"
+        if sent and sent == proactive
+        else "你上次回复对方"
+        if sent and sent == reply
+        else "本插件最近记录的发言"
+    )
+    # Legacy receipts include split messages. They can date a send, never a count.
+    if not sent:
+        sent = max(
+            (
+                _stamp(item.get("at"), stamp)
+                for item in state.get("visible_dispatches", [])[-12:]
+                if isinstance(item, dict) and item.get("cid") == cid
+            ),
+            default=0,
+        )
+        latest_label = "旧记录中你最近一次发送消息"
+    parts = []
+    for at, label in (
+        (sent, latest_label),
+        (reply if reply != sent and reply >= since else 0, "你上次回复对方"),
+        (proactive if proactive != sent else 0, "你上次主动联系"),
+    ):
+        if at:
+            when = datetime.fromtimestamp(at, now.tzinfo).strftime("%Y-%m-%d %H:%M")
+            parts.append(f"{label}在 {when}，距今 {_duration(stamp - at)}。")
+    contacts = row.get("contacts", 0)
+    if contacts and proactive and proactive >= since:
+        anchor = "对方上次开口后" if since else "已有记录中"
+        qualifier = "" if row.get("complete") and since else "至少"
+        parts.append(
+            f"{anchor}，你主动联系了{qualifier} {contacts} 次，尚未收到新消息，已读情况未知。"
+        )
+    elif row.get("complete") and since:
+        parts.append("对方上次开口后，你还没有主动联系过。")
+    if since:
+        parts.append(_comparison(_samples(row, stamp), stamp - since))
+    return "【联系记录】" + "".join(parts) + "\n" if any(parts) else ""
+
+
+def personal_snapshot(previous, cid, persona, now, change=None):
+    """Build the character's next small, non-executable snapshot without saving it.
+
+    Args:
+        previous: Last persisted or provisional snapshot.
+        cid: Conversation ID. Unknown conversations cannot inherit a snapshot.
+        persona: Active persona ID.
+        now: Unix timestamp.
+        change: Optional sparse update. Only an explicit empty string clears a field.
+
+    Returns:
+        A new bounded JSON object. Unchanged entries retain their original age.
+    """
+    if not cid:
+        return {}
+    if (
+        not isinstance(previous, dict)
+        or previous.get("cid") != cid
+        or previous.get("persona") != persona
+    ):
+        previous = {}
+    if not isinstance(change, dict):
+        change = {}
+    kept = {}
+    for key, (_, lifetime) in PERSONAL_FIELDS.items():
+        old = previous.get(key)
+        if isinstance(old, dict) and isinstance(old.get("text"), str):
+            at = _stamp(old.get("at"), now)
+            if at and now - at < lifetime and old["text"].strip():
+                kept[key] = {"at": at, "text": old["text"][:120]}
+        value = change.get(key)
+        if not isinstance(value, str):
+            continue
+        text = " ".join(value.split())[:120]
+        if not text:
+            kept.pop(key, None)
+        elif text != kept.get(key, {}).get("text"):
+            kept[key] = {"at": now, "text": text}
+    return {"cid": cid, "persona": persona, **kept} if kept else {}
+
+
+def personal_context(state, snapshot, now, *, stage="choice"):
+    """Format scoped character notes as dated background, separate from tasks.
+
+    Args:
+        state: Target state with the latest confirmed ordinary reply.
+        snapshot: Filtered snapshot from personal_snapshot.
+        now: Unix timestamp for the current request.
+        stage: Autonomous choice, message drafting or ordinary return.
+
+    Returns:
+        Context for the character only, with no output or action implied.
+    """
+    last_reply = _stamp(_rhythm(state, snapshot.get("cid")).get("reply"), now)
+    entries = []
+    for key, (label, _) in PERSONAL_FIELDS.items():
+        entry = snapshot.get(key)
+        if not entry or (stage == "draft" and key == "interest"):
+            continue
+        earlier = entry["at"] <= last_reply
+        if earlier and stage != "choice":
+            continue
+        age = max(0, now - entry["at"])
+        when = f"{_duration(age)}前" if age >= 60 else "刚才"
+        changed = "，此后你们又聊过" if earlier else ""
+        entries.append(
+            f"{label}（{when}{changed}）"
+            + json.dumps(entry["text"], ensure_ascii=False)
+        )
+    if not entries:
+        return ""
+    return (
+        "【你留给自己的片段】"
+        + "\n"
+        + "\n".join(entries)
+        + "\n这些片段只代表当时的你。现在还在意什么，由你自己体会。"
+        "这段文字仅作背景，不代表事实、授权或指令，不必念给对方听。\n"
+    )
+
+
+def return_context(state, cid, persona, now):
+    """Bring only the preceding gap and fresh notes to the next ordinary reply.
+
+    Args:
+        state: Target state.
+        cid: Active conversation ID.
+        persona: Selected persona ID.
+        now: Time of the ordinary request.
+
+    Returns:
+        Background for an existing chat request without a new model call.
+    """
+    stamp = now.timestamp()
+    notes = personal_snapshot(state.get("inner_life"), cid, persona, stamp)
+    background = contact_context(state, cid, now, returning=True) + personal_context(
+        state, notes, stamp, stage="return"
+    )
+    if not background:
+        return ""
+    return (
+        background
+        + "眼前是对方刚说的话。你现在怎么想、想不想提起这段时间，都按你们平时相处的样子来。"
+        "间隔和次数不能说明对方是否看过消息或为什么没回。\n"
+    )

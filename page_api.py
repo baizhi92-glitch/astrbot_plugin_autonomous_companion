@@ -193,7 +193,11 @@ class CompanionPageAPI:
                         # 当前用的是白天池还是夜间池、各用掉多少，供页面显示。
                         "pool": pool_snapshot(owner, state),
                         "state": {
-                            **state,
+                            **{
+                                key: value
+                                for key, value in state.items()
+                                if key not in {"inner_life", "contact_rhythm"}
+                            },
                             "notes": {
                                 key: dict(note, can_rewrite=can_write_card(note))
                                 if isinstance(note, dict)
@@ -1039,6 +1043,11 @@ class CompanionPageAPI:
             if umo in owner.running or umo in owner.chat_tasks:
                 raise ValueError("正在执行或整理，请稍后清空活跃统计")
             clear_activity(state)
+            rhythm = state.get("contact_rhythm")
+            if isinstance(rhythm, dict):
+                rhythm.pop("gaps", None)
+                if isinstance(rhythm.get("return"), dict):
+                    rhythm["return"].pop("comparison", None)
         elif action == "appointment_status":
             status = body.get("status")
             if status not in {"resolved", "cancelled"}:
