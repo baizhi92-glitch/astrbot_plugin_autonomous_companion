@@ -937,10 +937,9 @@ async def test_spontaneous_chat_can_mention_an_action_without_becoming_a_tool_ta
     plugin.config["general_execution_contract"] = True
     thought = "想聊聊画一张画的感觉"
     decision = {"action": "chat", "task" if with_task else "reason": thought}
-    answers = [SimpleNamespace(completion_text=json.dumps(decision))]
-    if with_task:
-        answers.append(SimpleNamespace(completion_text='{"mode":"reply","steps":[]}'))
-    plugin.context.llm_generate.side_effect = answers
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text=json.dumps(decision)
+    )
     plugin.context.tool_loop_agent.return_value = SimpleNamespace(
         completion_text='{"message":"啊，我又想起这事了。"}'
     )
@@ -948,7 +947,7 @@ async def test_spontaneous_chat_can_mention_an_action_without_becoming_a_tool_ta
     event.send = module.AutonomousEvent.send.__get__(event)
     plugin.context.conversation_manager.get_conversation = AsyncMock(return_value=None)
     await plugin.turn(event.unified_msg_origin)
-    assert plugin.context.llm_generate.await_count == len(answers)
+    plugin.context.llm_generate.assert_awaited_once()
     plugin.context.tool_loop_agent.assert_awaited_once()
     request = plugin.context.tool_loop_agent.await_args.kwargs
     assert (
@@ -2057,6 +2056,9 @@ async def test_resumed_blocker_is_reported_once_and_new_progress_still_sends():
     event.send = module.AutonomousEvent.send.__get__(event)
     plugin.context.conversation_manager.get_conversation = AsyncMock(return_value=None)
     task = "核对资料"
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text='{"action":"tools","resume_id":"job"}'
+    )
     state["execution_checkpoints"] = {
         "job": {
             "task_id": "job",
@@ -6985,9 +6987,8 @@ async def test_autonomous_save_respects_silence_and_explicit_sharing(
     assert event.send.await_count == int(expect_send)
     if message and expect_send:
         assert event.send.call_args.args[0].get_plain_text() == message
-    assert plugin.context.llm_generate.await_count == int(
-        not manual and task != "保存第四章草稿"
-    )
+    # Every autonomous attempt, including a draft resume, is her choice.
+    assert plugin.context.llm_generate.await_count == int(not manual)
 
 
 @pytest.mark.asyncio
@@ -7332,34 +7333,58 @@ def test_silent_work_receipts_selection():
 
 
 @pytest.mark.asyncio
-async def test_companion_shelf_import_keeps_full_body_and_deduplicates(monkeypatch, tmp_path):
+async def test_companion_shelf_import_keeps_full_body_and_deduplicates(
+    monkeypatch, tmp_path
+):
     from data.plugins.astrbot_plugin_autonomous_companion import companion_library
-    from data.plugins.astrbot_plugin_autonomous_companion.library import read_library_text
+    from data.plugins.astrbot_plugin_autonomous_companion.library import (
+        read_library_text,
+    )
 
     monkeypatch.setattr(companion_library.StarTools, "get_data_dir", lambda _: tmp_path)
     monkeypatch.setattr(companion_library, "_event_for", lambda *args: object())
     exported = {
         "available": True,
-        "works": [{
-            "id": "one", "title": "Story", "work_type": "短篇小说",
-            "content": "complete body", "status": "finished",
-            "revision": 1, "version_id": "version-1",
-        }],
+        "works": [
+            {
+                "id": "one",
+                "title": "Story",
+                "work_type": "短篇小说",
+                "content": "complete body",
+                "status": "finished",
+                "revision": 1,
+                "version_id": "version-1",
+            }
+        ],
     }
     api = SimpleNamespace(export_text_work_library=AsyncMock(return_value=exported))
-    meta = SimpleNamespace(activated=True, root_dir_name="astrbot_plugin_private_companion",
-                           name="PrivateCompanion", star_cls=SimpleNamespace(extension_api=api))
+    meta = SimpleNamespace(
+        activated=True,
+        root_dir_name="astrbot_plugin_private_companion",
+        name="PrivateCompanion",
+        star_cls=SimpleNamespace(extension_api=api),
+    )
     state = {"work_library": [], "library_removed": {}}
     owner = SimpleNamespace(
-        config={"companion_integration": True}, states={"test:FriendMessage:123": state},
-        new_state=dict, running={}, chat_tasks={}, save=AsyncMock(),
+        config={"companion_integration": True},
+        states={"test:FriendMessage:123": state},
+        new_state=dict,
+        running={},
+        chat_tasks={},
+        save=AsyncMock(),
         context=SimpleNamespace(get_all_stars=lambda: [meta]),
     )
-    first = await companion_library.import_companion_works(owner, "test:FriendMessage:123", ["one"])
-    second = await companion_library.import_companion_works(owner, "test:FriendMessage:123", ["one"])
+    first = await companion_library.import_companion_works(
+        owner, "test:FriendMessage:123", ["one"]
+    )
+    second = await companion_library.import_companion_works(
+        owner, "test:FriendMessage:123", ["one"]
+    )
     assert first["imported"] == 1 and second["skipped"] == 1
     assert len(state["work_library"]) == 1
-    assert read_library_text(state, state["work_library"][0]["id"]).endswith("complete body")
+    assert read_library_text(state, state["work_library"][0]["id"]).endswith(
+        "complete body"
+    )
 
 
 @pytest.mark.asyncio
@@ -7635,11 +7660,8 @@ def test_silence_and_continuation_semantics_are_spelled_out():
     assert "对方开口时回到你们的对话" in module.DECISION_PROMPT
     assert "只要想聊就可以选 chat" in module.DECISION_PROMPT
     assert "想接着说就接着说" in module.AUTONOMOUS_DIALOGUE_PROMPT
-    assert "用 next_task 简单记下话头" in module.TURN_OUTPUT
-    assert "只有间隔没有可接续的内容，不会安排续行" in module.TURN_OUTPUT
-    assert "结果里省略或留空会沿用" in module.TURN_OUTPUT
-    assert "要结束续行就把 continue_after_seconds 设为 0" in module.TURN_OUTPUT
-    assert "具体工作续行也按这个规则，next_task 写未完成的事，continue_after_seconds 写间隔" in module.TURN_OUTPUT
+    assert "只填 continue_after_seconds" in module.TURN_OUTPUT
+    assert "具体工作续行要两个字段一起给" in module.TURN_OUTPUT
     assert "对方发来消息时会中断原续行" in module.TURN_OUTPUT
     for prompt in (
         module.DECISION_PROMPT,

@@ -287,7 +287,7 @@ async def run_task(owner, umo, job):
         if stage_status == "completed":
             family = required_action(job["goal"], long_task=True)
             verification, proof_reason = execution_verdict(
-                event, family, long_task=True
+                event, family, long_task=True, task=job["goal"]
             )
             # An older failed attempt is not unresolved if the very same call
             # subsequently succeeded; never discard the original receipt.

@@ -134,14 +134,14 @@ async def test_control_output_reads_original_without_repair():
 
 
 @pytest.mark.asyncio
-async def test_control_output_still_repairs_plain_text():
+async def test_control_output_still_repairs_broken_control_data():
     plugin = make_plugin()
     plugin.context.llm_generate = AsyncMock(
         return_value=make_response(
             json.dumps({"message": "好的", "summary": "说一句"}, ensure_ascii=False)
         )
     )
-    response = make_response("不加 JSON 的普通回复")
+    response = make_response('{"message":"好的"')
     result = await module.AutonomousCompanion.control_output(
         plugin, response, "provider", "action"
     )

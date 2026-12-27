@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 LOOKBACK_HOURS = 22
 
@@ -38,6 +38,22 @@ def plain_error(text, limit=80):
     """
     value = str(text or "").strip()
     if not value:
+        return ""
+    # Parser and internal verification diagnostics belong to the log, not
+    # a request for the recipient to fix the bot or re-send a manuscript.
+    if any(
+        marker in value
+        for marker in (
+            "模型执行结果的",
+            "必须为文本",
+            "尚缺执行凭据",
+            "执行契约",
+            "主动选择格式",
+            "JSON 控制",
+            "模型返回空内容",
+            "目标动作成功的可核对凭据",
+        )
+    ):
         return ""
     lowered = value.lower()
     for needle, phrase in _KNOWN_ERRORS:
@@ -139,7 +155,11 @@ def _recent_actions(state, now):
             receipt = json.loads(item.get("summary", ""))
         except (TypeError, ValueError):
             continue
-        if not isinstance(receipt, dict) or receipt.get("saved") is not True:
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("saved") is not True
+            or receipt.get("changed") is False
+        ):
             continue
         title = receipt.get("title")
         if not isinstance(title, str) or not title.strip():
@@ -180,7 +200,8 @@ def build_digest(owner, state, now=None):
             "at": float(record.get("at", 0) or 0),
         }
         for record in (state.get("stalls") or {}).values()
-        if isinstance(record, dict) and float(record.get("at", 0) or 0) >= since
+        if isinstance(record, dict)
+        and since <= float(record.get("at", 0) or 0) <= now.timestamp()
     ]
     # 说不出人话的（护栏回执、纯英文内部报错）一律不进报告。
     readable = [item for item in stalls if item["label"]]
@@ -190,6 +211,8 @@ def build_digest(owner, state, now=None):
         if isinstance(item, dict) and item.get("status") == "pending"
     ]
     last_turn = state.get("last_turn") or {}
+    finished = last_turn.get("finished_at")
+    recent = isinstance(finished, (int, float)) and since <= finished <= now.timestamp()
     alerts = []
     stalled = [item for item in readable if item["count"] >= 3]
     if stalled:
@@ -199,7 +222,7 @@ def build_digest(owner, state, now=None):
             + " 处反复失败："
             + "；".join(item["label"] for item in stalled[:2])
         )
-    if night and night.get("pool"):
+    if night.get("pool") == (now.date() - timedelta(days=1)).isoformat():
         limit = owner.number("daily_tool_limit", 300, 0, 100000)
         percent = owner.number("night_budget_percent", 40, 0, 200)
         night_limit = max(1, limit * percent // 100) if limit else 0
@@ -211,9 +234,11 @@ def build_digest(owner, state, now=None):
         "actions": _recent_actions(state, now),
         "failures": readable[:4],
         "waiting": waiting[:4],
-        "last_error": plain_error(state.get("last_error"), 160),
-        "blocked": plain_error(last_turn.get("summary"), 200)
-        if str(last_turn.get("status", "")) in {"blocked", "failed"}
+        "last_error": humanize_failure(last_turn.get("error"), 160)
+        if recent and last_turn.get("status") == "failed"
+        else "",
+        "blocked": humanize_failure(last_turn.get("blocked_reason"), 200)
+        if recent and last_turn.get("status") == "blocked"
         else "",
         "night": {
             "tools": int(night.get("tools", 0) or 0),
@@ -255,10 +280,6 @@ def digest_text(digest):
         lines.append("上一轮受阻原因：" + digest["blocked"])
     elif digest["last_error"]:
         lines.append("最近一次提示：" + digest["last_error"])
-    if digest["plan"]:
-        lines.append("尚未执行的计划（不代表今晚一定会做）：" + digest["plan"])
-    if digest["projects"]:
-        lines.append("在做的项目：" + "；".join(digest["projects"]))
     return "\n".join(lines)
 
 

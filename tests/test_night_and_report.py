@@ -457,3 +457,75 @@ def test_digest_without_real_failures_has_no_alert():
         }
     }
     assert morning.build_digest(owner, state, now=at(8))["alerts"] == []
+
+
+def test_report_ignores_internal_protocol_errors_and_noop_saves():
+    state = {
+        "journal": [
+            {
+                "time": at(2).isoformat(timespec="seconds"),
+                "action": "work_saved",
+                "summary": json.dumps(
+                    {"saved": True, "title": "旧稿", "changed": False}
+                ),
+            }
+        ],
+        "stalls": {
+            "format": {
+                "count": 4,
+                "reason": "模型执行结果的 message 必须为文本",
+                "at": at(7).timestamp(),
+            }
+        },
+        "last_turn": {"status": "blocked", "summary": "尚缺执行凭据：保存草稿"},
+        "future_task": "以前搁下的旧任务",
+        "projects": [{"title": "已聊过的旧题目", "status": "active"}],
+    }
+    digest = morning.build_digest(make_owner(), state, now=at(8))
+    assert not digest["alerts"] and not morning.fallback_text(digest)
+    text = morning.digest_text(digest)
+    for detail in ("旧稿", "message", "执行凭据", "旧任务", "旧题目"):
+        assert detail not in text
+
+
+@pytest.mark.asyncio
+async def test_report_defers_after_actual_proactive_text_then_uses_only_real_updates():
+    plugin, state, event = make_plugin()
+    state["contact_rhythm"] = {"cid": event.cid, "proactive": time.time() - 4}
+    state["projects"] = [{"title": "无关旧计划", "status": "active"}]
+    await plugin.morning_report(event.unified_msg_origin)
+    plugin.deliver.assert_not_awaited()
+    plugin.context.llm_generate.assert_not_awaited()
+    assert not state.get("morning_report")
+    state["contact_rhythm"]["proactive"] -= 600
+    await plugin.morning_report(event.unified_msg_origin)
+    plugin.deliver.assert_awaited_once()
+    prompt = plugin.context.llm_generate.await_args.kwargs["prompt"]
+    assert "接口超时" in prompt and "无关旧计划" not in prompt
+
+
+def test_old_failures_cannot_piggyback_on_a_new_morning_result():
+    state = {
+        "last_turn": {
+            "finished_at": at(3, day=6).timestamp(),
+            "status": "blocked",
+            "summary": "旧稿读取失败",
+        },
+        "last_error": "旧文件找不到",
+        "night_usage": {"pool": "2026-11-05", "tools": 120},
+        "stalls": {
+            "future": {"reason": "将来才发生", "count": 5, "at": at(15).timestamp()}
+        },
+        "journal": [
+            {
+                "time": at(5).isoformat(),
+                "action": "work_saved",
+                "summary": json.dumps({"saved": True, "title": "新作"}),
+            }
+        ],
+    }
+    digest = morning.build_digest(make_owner(), state, now=at(8))
+    text = morning.digest_text(digest)
+    assert "新作" in text
+    assert not digest["alerts"]
+    assert not any(word in text for word in ("旧稿", "旧文件", "将来才发生"))

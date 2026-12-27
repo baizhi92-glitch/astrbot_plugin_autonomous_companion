@@ -11,6 +11,7 @@ owner 表示这项偏好、事实或感受属于谁。只把发言的用户本�
 verdict 取 interest、fact、preference 或 skip。自己的主观评价、审美、取舍、反感和偏爱属于 interest；稳定背景、限制、经历形成的习惯属于 fact；以后也要遵守的沟通、相处或交付方式才是 preference。只发生了一次、一次请求、测试操作、主体不明、对别人的评价转述、引文、假设、反问、玩笑、撤回、没有上下文就不知道对象时选 skip。明确的体验评价和单纯发生过某事分开判断。说明“要测试自动记录，先别手动写”只针对这次操作，不得设为长期边界。测试功能的同时也可以说出真实喜好，只有明确指明那句话是假的或不让记时才作废。
 supported 为布尔值。只有标题和正文每一处都由原话支持才为 true。不得增加原因、频率、程度、时间、关联喜好、行为要求或他人信息。保留原话否定、对象、条件和限定。宁可判正文不可靠，也不能让一句评价变成绝对喜爱。原话成立但改写有错时，仍给正确的 verdict，supported 填 false。
 subject 只摘出原文中具体、可独立识别的对象名，不能改写，不能只写泛称。只有明确表达对这整个对象的无条件喜好或反感时 stance 才填 like 或 dislike；对某一方面的评价、有条件、复合或中性描述都填空字符串。不能确定对象时 subject 填空字符串。
+若当前候选附有 previous_quotes，那是这个人以往确认过的相处偏好，仅供辨认这次是否重申了同一件事。本人此刻明确提醒你沿用原来的称呼、习惯或相处方式，双方、对象、方向、条件都吻合时，填 owner 为 user、verdict 为 preference、supported 为 true，subject 逐字摘两次共有的具体对象，并在 reconfirm 填对应的一个整数 id。口语提醒也算。不能用旧句补出新事实。只问问题、一次性要求、责怪、反话和一时情绪选 skip。改变主意或有新条件时单独核对本次原话。未重申时省略 reconfirm。
 只输出 JSON 对象 {"checks":[{"index":0,"owner":"user","verdict":"interest","subject":"原文对象","stance":"","supported":true}]}。"""
 
 
@@ -22,16 +23,24 @@ class NoteCheck:
     supported: bool
     subject: str
     stance: str
+    reconfirm: tuple[str, dict] | None = None
+
+
+_OPPOSED = re.compile(
+    r"(?<!特)别(?!人|的)|不要|不再|不准|不许|不必|不用|不喜欢|不想|不希望|不需要|"
+    r"不愿|不爱|讨厌|反感|禁止|拒绝|取消|避免|停止|换掉"
+)
 
 
 def parse_note_checks(
-    payload: dict, candidates: dict[int, dict]
+    payload: dict, candidates: dict[int, dict], *, references: dict | None = None
 ) -> dict[int, NoteCheck]:
     """Bind unique decisions to the offered indices and literal subjects.
 
     Args:
         payload: Parsed response from the independent review.
         candidates: Eligible extraction proposals by batch index.
+        references: Local snapshots for the exact quotes offered to this batch.
 
     Returns:
         Supported decisions only, leaving missing or malformed rows to local checks.
@@ -69,12 +78,25 @@ def parse_note_checks(
         stance = row.get("stance")
         if verdict != "interest" or not subject or stance not in ("like", "dislike"):
             stance = ""
-        checks[index] = NoteCheck(
-            verdict,
-            row.get("supported") is True and verdict == original["kind"],
-            subject,
-            stance,
-        )
+        supported = row.get("supported") is True and verdict == original["kind"]
+        previous = None
+        if (ref := row.get("reconfirm")) is not None:
+            if type(ref) is int:
+                previous = (references or {}).get((index, ref))
+            if not (
+                previous
+                and row.get("owner") == "user"
+                and verdict == "preference"
+                and supported
+                and len(subject) >= 2
+                and subject in previous[1]["evidence"]
+                and bool(_OPPOSED.search(original["evidence"]))
+                == bool(_OPPOSED.search(previous[1]["evidence"]))
+            ):
+                # An invalid reference is not permission to insert a new row.
+                checks[index] = NoteCheck("skip", False, "", "")
+                continue
+        checks[index] = NoteCheck(verdict, supported, subject, stance, previous)
     return checks
 
 

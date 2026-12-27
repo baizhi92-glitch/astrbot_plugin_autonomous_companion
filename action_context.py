@@ -59,6 +59,10 @@ def _receipt_line(receipt):
             return f"{tool}：失败，{_clip(reason, 150)}"
         if data.get("saved") is True:
             title = data.get("title") or data.get("path") or "文件"
+            if data.get("changed") is False:
+                return ""
+            if data.get("status") == "drafting":
+                return f"{tool}：保存了草稿《{_clip(title, 80)}》"
             return f"{tool}：保存成功《{_clip(title, 80)}》"
         if data.get("status") == "completed" and data.get("outputs"):
             return f"{tool}：完成，产出 {len(data.get('outputs') or [])} 项"

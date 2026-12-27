@@ -90,7 +90,10 @@ def test_response_repair_call_is_counted_once():
     event = SimpleNamespace(unified_msg_origin="origin")
     result = asyncio.run(
         owner.control_output(
-            SimpleNamespace(completion_text="not json"), "provider", "action", event
+            SimpleNamespace(completion_text='{"message":"ok"'),
+            "provider",
+            "action",
+            event,
         )
     )
     assert result["message"] == "ok"

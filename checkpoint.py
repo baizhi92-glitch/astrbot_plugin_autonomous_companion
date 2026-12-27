@@ -7,12 +7,12 @@ import time
 import uuid
 
 from .action_context import completed_action_match
+from .cancellations import cancelled_match
 from .compiled_work import CHAPTER_NUMBER, chapter_identity, draft_sections
 from .library import normalized_work_body, read_library_text
 from .planning import blocked_project_task
 
-# 一个待办断点被自动续跑的次数上限。断点没有时间过期机制，只要 pending 就会被
-# 下一轮选中；同一件事反复"再证明一次"能挂几个小时（2026-11-10 发歌那次就是）。
+# A suggestion does not consume an attempt. Only actually resuming counts.
 MAX_CHECKPOINT_RESUMES = 4
 
 # Older prompts let a conversational share become a resumable task title.
@@ -62,10 +62,14 @@ def save_checkpoint(event):
         previous = event.state.get("execution_checkpoints", {}).get(
             getattr(event, "checkpoint_id", ""), {}
         )
+        if not previous:
+            previous = getattr(event, "resumed_checkpoint_limits", {})
         event.state["execution_checkpoint"] = {
             "task": task,
             "task_id": getattr(event, "checkpoint_id", ""),
             "cid": event.cid,
+            "persona": str(getattr(event, "persona_id", "") or ""),
+            "shelved": getattr(event, "checkpoint_shelved", False),
             "updated_at": time.time(),
             "contract": copy.deepcopy(getattr(event, "execution_contract", {})),
             "receipts": copy.deepcopy(getattr(event, "action_receipts", [])[-40:]),
@@ -180,26 +184,47 @@ def drop_chat_checkpoint(state, identifier: str) -> bool:
     return removed
 
 
-def resume_checkpoint(event, task):
+def resume_checkpoint(event, task, *, selected=None):
+    """Restore only the chosen record for this conversation and persona.
+
+    Args:
+        event: Active execution event.
+        task: Exact goal, never a related chat topic.
+        selected: Specific eligible checkpoint chosen during this turn.
+
+    Returns:
+        Whether the saved execution contract was restored.
+    """
+    persona = str(getattr(event, "persona_id", "") or "")
     saved = event.state.get("execution_checkpoint", {})
     candidates = [
         item
         for item in event.state.get("execution_checkpoints", {}).values()
-        if item.get("pending")
+        if isinstance(item, dict)
+        and item.get("pending")
         and item.get("task") == task
         and item.get("cid") == event.cid
+        and item.get("persona", persona) == persona
     ]
-    if candidates:
+    if selected is not None:
+        saved = selected
+    elif candidates:
         saved = max(candidates, key=lambda item: item.get("updated_at", 0))
     event.checkpoint_task = task
+    event.resumed_checkpoint_limits = {}
     if (
         not saved.get("pending", True)
         or saved.get("task") != task
         or saved.get("cid") != event.cid
+        or saved.get("persona", persona) != persona
     ):
         event.checkpoint_id = uuid.uuid4().hex
         return False
     event.checkpoint_id = saved.get("task_id") or uuid.uuid4().hex
+    event.resumed_checkpoint_limits = {
+        "next_attempt_at": saved.get("next_attempt_at", 0),
+        "resume_count": saved.get("resume_count", 0),
+    }
     event.action_receipts = copy.deepcopy(saved.get("receipts", []))
     event.media_deliveries = saved.get("media_deliveries", 0)
     event.execution_contract = copy.deepcopy(saved.get("contract", {}))
@@ -298,13 +323,19 @@ def reconcile_saved_chapters(state, cid):
     return sorted(closed)
 
 
-def next_checkpoint(state, cid, now=None):
+def next_checkpoint(
+    state, cid, now=None, *, persona_id=None, task=None, selected=None, after_id=None
+):
     """Pick the least recently updated eligible task, not the last task forever.
 
     Args:
         state: Per-target task index.
         cid: Current conversation identity.
         now: Optional clock.
+        persona_id: Current persona for scoped checkpoints.
+        task: Restrict to an explicitly selected goal when provided.
+        selected: Revalidate the exact record offered before a model call.
+        after_id: Rotate optional suggestions after a previously ignored item.
 
     Returns:
         An eligible pending checkpoint or None.
@@ -317,8 +348,17 @@ def next_checkpoint(state, cid, now=None):
     candidates = [
         item
         for item in index.values()
-        if item.get("pending")
+        if isinstance(item, dict)
+        and (selected is None or item is selected)
+        and item.get("pending")
         and item.get("cid") == cid
+        and (persona_id is None or item.get("persona", persona_id) == persona_id)
+        and isinstance(item.get("task"), str)
+        and item["task"].strip()
+        and (task is None or item["task"] == task)
+        and not item.get("shelved")
+        and not item.get("manual_review")
+        and not cancelled_match(state, item["task"])
         and not (
             not item.get("project_id")
             and WORK_SHARE_TASK.fullmatch(str(item.get("task") or "").strip())
@@ -339,32 +379,53 @@ def next_checkpoint(state, cid, now=None):
             )
         )
     ]
-    return (
-        min(candidates, key=lambda item: item.get("updated_at", 0))
-        if candidates
-        else None
-    )
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item.get("updated_at") or 0)
+    if after_id:
+        for index, item in enumerate(candidates):
+            if (item.get("task_id") or "legacy") == after_id:
+                # Leave a heartbeat free of reminders when there is just one.
+                if len(candidates) == 1:
+                    return None
+                return candidates[(index + 1) % len(candidates)]
+    return candidates[0]
 
 
-def count_checkpoint_resume(state, task: str) -> int:
+def count_checkpoint_resume(state, task: str, *, selected=None) -> int:
     """Count one automatic resume against a pending checkpoint.
 
     Args:
         state: Per-target task index.
         task: Task text identifying the resumed checkpoint.
+        selected: Count only this checkpoint and its matching legacy copy.
 
     Returns:
         The highest resume count recorded for that task.
     """
     count = 0
-    legacy = state.get("execution_checkpoint", {})
-    if isinstance(legacy, dict) and legacy.get("task") == task:
-        legacy["resume_count"] = int(legacy.get("resume_count", 0)) + 1
-        count = legacy["resume_count"]
-    for item in (state.get("execution_checkpoints") or {}).values():
-        if item.get("task") == task:
-            item["resume_count"] = int(item.get("resume_count", 0)) + 1
-            count = max(count, item["resume_count"])
+    records = [
+        *state.get("execution_checkpoints", {}).values(),
+        state.get("execution_checkpoint"),
+    ]
+    seen = set()
+    for item in records:
+        if not isinstance(item, dict) or id(item) in seen or item.get("task") != task:
+            continue
+        if (
+            selected is not None
+            and item is not selected
+            and (
+                not selected.get("task_id")
+                or item.get("task_id") != selected["task_id"]
+                or item.get("cid") != selected.get("cid")
+                or item.get("persona") != selected.get("persona")
+            )
+        ):
+            continue
+        seen.add(id(item))
+        item["resume_count"] = int(item.get("resume_count", 0)) + 1
+        count = max(count, item["resume_count"])
     return count
 
 

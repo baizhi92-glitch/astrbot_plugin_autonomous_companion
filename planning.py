@@ -12,6 +12,8 @@ from .cancellations import cancelled_match, related
 from .conditions import validate_conditions
 from .lifecycle import appointment_updates
 from .note_cards import NoteCheck, casual_opinion, note_card
+from .note_retrieval import lexical_similarity
+from .note_voice import can_write_card
 from .notes import NOTE_KINDS, free_note_key, preference_identity
 
 PROJECT_SLOT_STATUSES = frozenset({"active", "paused"})
@@ -671,7 +673,7 @@ CHAT_NOTE_PROMPT = """你只从当前私聊里用户本人说的话整理以后�
 只输出 JSON 对象，必须包含 note_updates 数组，每轮最多 3 条。不确定时省略，没有可靠内容时输出 {"note_updates":[]}。
 每项含 key（具体而稳定的主题短标题）、value（核对用的客观原意，便签正文将由角色另写）、kind（interest、fact 或 preference）、evidence（逐字原话）、confirmed（明确时为 true）。不能把示例当作证据。
 只能从 user_messages 提取。“我”是发言的用户，“你”是被称呼的角色。先找出这句话能告诉你关于用户本人的什么事。用户提及角色或他人的口味、习惯和感受，不能算到用户头上。若在比较两人的选择，只提取用户自己那一侧。用户明确评价角色的作品、表达喜欢怎样被对待，则记录用户欣赏的细节或相处要求。逐条理解整批原话，联系前后文辨认对象和意图，不把助手的话、历史假设或自己的猜测补进去。允许省略主语、倒装、方言、口语和不熟悉的名称，领域和表达方式不限。一次明确的表达就足够，不要求出现“我喜欢”“每次”“以后”。
-interest 是本人直接表达的取舍、评价、偏爱、反感或爱好。对具体事物说“太对胃口了”“配色绝了”“吃不惯”“听多少遍也不腻”都可能有价值。单纯说用过、玩过、吃过一次不能推成喜欢。fact 是生活习惯、背景、长期限制和其他值得在日后相处中记住的自述。preference 只记后续相处时也适用的沟通边界、协作方式和用户对反复互动的明确反馈，不把一次操作当永久要求。
+interest 是本人直接表达的取舍、评价、偏爱、反感或爱好。对具体事物说“太对胃口了”“配色绝了”“吃不惯”“听多少遍也不腻”都可能有价值。单纯说用过、玩过、吃过一次不能推成喜欢。fact 是生活习惯、背景、长期限制和其他值得在日后相处中记住的自述。preference 只记后续相处时也适用的沟通边界、协作方式和用户对反复互动的明确反馈，不把一次操作当永久要求。口语中明确提醒你沿用某个具体称呼、习惯或相处方式，也可作为 preference 交给核对员。只描述这次提醒，别擅自加上“总是”“以后都”。
 key 像便签标题，例如“咖啡口味”“喜欢的游戏”“相处节奏”，聚焦特定对象，去掉称呼、语气词和表态句。value 只提炼这句话能说明的内容，用“对方”指说话人。有理由、细节、场合时一并保留。评价事物与评价说话人本人要分清，不能把欣赏某个特点写成自己具有这个特点。短句一两句话就好，不为凑长度补充事实。不要照抄原话，不添加建议、绝对化判断或原文没有的要求。正反取向要准确。
 evidence 必须逐字复制完整独立陈述，保留主语、否定、条件和时间范围。不可拼接多条消息、断章取义或只摘关键词。每条记录应当只凭它自己的原话就能成立。
 不记问题、猜测、转述、假设、玩笑、角色扮演、敏感身份信息、具体地址、凭据、当天安排和单次任务。为了测试而暂时要求你不要动手，不代表长期不让你做某事。后文明确说某句是假的、测试或不让记时，跳过那句。不要自动删除记录，不要改写手动或固定记录。
@@ -939,6 +941,55 @@ def note_check_candidates(proposals: list[dict], sources: list[str]) -> dict[int
             "kind": row["kind"],
         }
     return candidates
+
+
+def preference_references(
+    candidates: dict[int, dict], notes: dict, cids: set[str]
+) -> dict:
+    """Offer at most two literal quotes in the existing private review call.
+
+    Args:
+        candidates: Checked proposals to enrich with public quote IDs only.
+        notes: Current private notes, kept local apart from eligible quotes.
+        cids: Verified windows for this private user and persona.
+
+    Returns:
+        Original snapshots keyed by proposal and reference ID for a conditional update.
+    """
+    choices = [
+        (index, row["evidence"])
+        for index, row in candidates.items()
+        if row["kind"] == "preference" and not _NOTE_TRANSIENT.search(row["evidence"])
+    ]
+    if not cids or not choices:
+        return {}
+    ranked = []
+    for key, note in notes.items():
+        if (
+            not can_write_card(note)
+            or note["kind"] != "preference"
+            or not isinstance(note.get("voice_cid"), str)
+            or note["voice_cid"] not in cids
+            or note.get("split_choice")
+            or note["value"] != note["evidence"]
+            or len(note["evidence"]) > 120
+            or _NOTE_NO_STORE.search(note["evidence"])
+            or _NOTE_REPORTED.search(note["evidence"])
+            or _NOTE_STORY.search(note["evidence"])
+        ):
+            continue
+        for index, evidence in choices:
+            score = lexical_similarity(evidence, note["evidence"])
+            if score >= 0.18:
+                ranked.append((score, index, key, note))
+    snapshots = {}
+    ranked.sort(key=lambda row: row[0], reverse=True)
+    for ref, (_, index, key, note) in enumerate(ranked[:2], 1):
+        candidates[index].setdefault("previous_quotes", []).append(
+            {"id": ref, "quote": note["evidence"]}
+        )
+        snapshots[index, ref] = (key, copy.deepcopy(note))
+    return snapshots
 
 
 def _verified_note_in_scope(
@@ -1477,6 +1528,23 @@ def review_note_updates(
                     )
                     key = free_note_key(retained_notes, title[:80])
             elif kind == "preference":
+                if verified and check.reconfirm is not None:
+                    saved_key, snapshot = check.reconfirm
+                    # Never create, relabel or broaden a preference on a reminder.
+                    if (
+                        split_choice
+                        or check.subject not in statement
+                        or retained_notes.get(saved_key) != snapshot
+                        or _NOTE_TRANSIENT.search(statement)
+                    ):
+                        continue
+                    stamp = time.time()
+                    retained_notes[saved_key] = dict(
+                        snapshot, confirmed_at=stamp, updated_at=stamp
+                    )
+                    semantic += 1
+                    accepted += 1
+                    continue
                 topic, choice, replaces = preference_identity(statement)
                 same_topic = []
                 duplicate = False

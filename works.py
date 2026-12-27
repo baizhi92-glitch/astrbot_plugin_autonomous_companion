@@ -14,6 +14,7 @@ from .compiled_work import chapter_identity, refresh_finished_collection
 from .creative_artifacts import CREATIVE_ARTIFACT_TOOL, resolve_creative_artifact_path
 from .library import (
     catalogue_receipt,
+    normalized_work_body,
     read_library_text,
     register_local_work,
     text_content_hash,
@@ -110,7 +111,9 @@ class ReadWorkTool(FunctionTool):
         for source, row in candidates:
             identifier = row["id"]
             digest = row.get("content_hash")
-            archived = "id:" + identifier in marks or bool(digest and "hash:" + digest in marks)
+            archived = "id:" + identifier in marks or bool(
+                digest and "hash:" + digest in marks
+            )
             foreign = source != origin
             if (
                 row.get("producer")
@@ -132,9 +135,16 @@ class ReadWorkTool(FunctionTool):
                 try:
                     if row["producer"] == CREATIVE_ARTIFACT_TOOL:
                         resolve_creative_artifact_path(path, origin)
-                    elif path.parent not in {root, root / "drafts", root / "imports"} or path.resolve() != path:
+                    elif (
+                        path.parent not in {root, root / "drafts", root / "imports"}
+                        or path.resolve() != path
+                    ):
                         continue
-                    if not path.is_file() or path.stat().st_nlink > 1 or "inline_content" in row:
+                    if (
+                        not path.is_file()
+                        or path.stat().st_nlink > 1
+                        or "inline_content" in row
+                    ):
                         continue
                 except (ValueError, OSError, RuntimeError):
                     continue
@@ -197,7 +207,7 @@ class SaveWorkTool(FunctionTool):
     def __init__(self, event):
         super().__init__(
             name="autonomous_save_work",
-            description="将完整正文保存到本地作品库；分轮创作可用 mode=draft 创建/更新草稿（显示‘创作中’），完成后用 mode=final 定稿。草稿不算完成，不得当作成品汇报或投递。外部陪伴作品库同步是可选的，以真实回执为准；未安装不影响本地保存。",
+            description="将完整正文保存到本地作品库；分轮创作可用 mode=draft 创建/更新草稿（显示‘创作中’），完成后用 mode=final 定稿。changed 表示草稿正文是否真的改变。草稿保存成功不等于定稿，不得当作成品汇报或投递。外部陪伴作品库同步是可选的，以真实回执为准；未安装不影响本地保存。",
             parameters={
                 "type": "object",
                 "properties": {
@@ -280,6 +290,13 @@ class SaveWorkTool(FunctionTool):
             )
 
         if mode == "draft":
+            # A read-back can include the display title. Re-saving it must not
+            # add another heading or manufacture an edit on Windows newlines.
+            body = normalized_work_body(content, title)
+            if not body or body.lstrip("# ").strip() == title.strip():
+                raise ValueError("草稿需要标题之外的正文")
+            if body != content.strip():
+                content = body
             # Find existing draft by work_id
             state = self.event.state
             inherited_from = ""
@@ -310,20 +327,43 @@ class SaveWorkTool(FunctionTool):
                     if not owns_draft(work_item):
                         raise ValueError("只能更新当前会话中由本工具创建的草稿")
                     target = Path(work_item["path"])
+                    previous_title = work_item.get("title", "")
+                    title_changed = title.strip() != previous_title.strip()
+                    if title_changed:
+                        body = normalized_work_body(body, previous_title)
+                        if (
+                            not body
+                            or body.lstrip("# ").strip() == previous_title.strip()
+                        ):
+                            raise ValueError("草稿需要标题之外的正文")
+                        content = body
                     text = title.strip() + "\n\n" + content
-                    await asyncio.to_thread(replace_work_text, target, text)
+                    current = await asyncio.to_thread(
+                        target.read_text, encoding="utf-8-sig"
+                    )
+                    changed = normalized_work_body(current, previous_title) != body
                     receipt = {
                         "saved": True,
-                        "title": title[:200],
+                        "changed": changed,
+                        "title_changed": title_changed,
+                        "title": title.strip()[:200],
                         "path": str(target.resolve()),
                         "characters": len(content),
                         "status": "drafting",
                         "work_id": work_id,
                         "inherited_from": inherited_from,
                     }
+                    if not changed and not title_changed:
+                        receipt["title"] = work_item.get("title") or title[:200]
+                        receipt["note"] = "已有草稿正文相同，本次未改稿或另存。"
+                        return json.dumps(receipt, ensure_ascii=False)
+                    await owner.check_current(self.event)
+                    await asyncio.to_thread(replace_work_text, target, text)
                     catalogue_receipt(
                         state, "autonomous_save_work", json.dumps(receipt)
                     )
+                    if not changed:
+                        receipt["note"] = "仅更新了标题，草稿正文未改动。"
                     record_evidence(
                         state, "work_saved", json.dumps(receipt, ensure_ascii=False)
                     )
@@ -357,6 +397,7 @@ class SaveWorkTool(FunctionTool):
                 "path": str(path.resolve()),
                 "characters": len(content),
                 "status": "drafting",
+                "changed": True,
                 "work_id": None,
             }
             register_local_work(

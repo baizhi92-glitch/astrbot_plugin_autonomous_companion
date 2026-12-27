@@ -445,6 +445,12 @@ def catalogue_receipt(state, tool, text, *, media_only=False, local_outputs=None
         return 0
     if not isinstance(value, dict):
         return 0
+    if (
+        tool == "autonomous_save_work"
+        and value.get("changed") is False
+        and not value.get("title_changed")
+    ):
+        return 0
     candidates = []
     if value.get("status") == "completed" and isinstance(value.get("outputs"), dict):
         for output in value["outputs"].values():
