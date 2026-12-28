@@ -105,6 +105,7 @@ from .diagnostics import (
 )
 from .dialogue_context import (
     REAL_TIME_RULES,
+    dispatch_source,
     dispatched_context,
     real_time_context,
     recent_dispatches,
@@ -193,6 +194,7 @@ from .planning import (
     withdraws_recent_note,
 )
 from .recent_schedule import observe_recent_schedule
+from .search_history import attach_search_view, detach_search_view
 from .service_check import refresh_services
 from .skill_context import load_skill_context
 from .task_control import cancel_tasks, pending_tasks
@@ -252,11 +254,11 @@ from .works import READ_WORK_TOOL, ReadWorkTool, SaveWorkTool
 AUTONOMOUS_DIALOGUE_PROMPT = """现在是你自己的时间。此刻你想做什么？
 有些事只有你自己觉得有意思，这也很好。你可以顺着自己的好奇心走一会儿，享受做这件事本身。有没有成果、要不要讲给谁听，都由你。
 上次的心情也许还在，也许已经淡了。刚听到的一句话、手里的事，甚至这段安静的时间，都可能让你的想法变一变。你可以和对方看法不同，也可以和昨天的自己不同。
-只是想找这个人说说话，就已经是个理由。你们聊过的事，想接着说就接着说，想聊别的也可以。心里有话，留给自己也好。此刻没什么特别的感受也很自然。
+只是想找这个人说说话，就已经是个理由。你们聊过的事，想接着说就接着说，想聊别的也可以。同样的心意，说过了也可以再说，怎么表达由你。心里有话，留给自己也好。此刻没什么特别的感受也很自然。
 """
 
 PERSONAL_OPTIONS = """有想留给下次的自己的吗？在结果里可选填 self_state 对象。feeling 写一句此刻的心情，interest 写一句自己还感兴趣的想法、观察或疑问。想留哪项就写哪项，用自己的话，每项最多 120 字。省略就沿用，某项填空字符串就放下它。选 silent 或 wait 也能留。
-这是你的小记，和要发的话、待办、对方的偏好分开。写下它不会自动联系对方或安排任务。
+小记写的是当时的你。哪些还在心里，哪些已经说出口，可以对照后来的聊天。小记和要发的话、待办、对方的偏好分开。写下它不会自动联系对方或安排任务。
 """
 
 DECISION_PROMPT = """这是一次自主唤醒。聊天记录可以帮你记起你们聊到了哪里。
@@ -1007,7 +1009,7 @@ class CheckedPerspectiveMemoryBridge:
 
 
 @register(
-    "AutonomousCompanion", "local", "爱：我只在乎你：自主心跳与无回复续行", "1.13.41"
+    "AutonomousCompanion", "local", "爱：我只在乎你：自主心跳与无回复续行", "1.13.42"
 )
 class AutonomousCompanion(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
@@ -3865,7 +3867,9 @@ class AutonomousCompanion(Star):
             inbound_recent
             and bounded
             and bounded[-1]["role"] == "user"
-            and not recent_dispatches(state, event.cid, bounded)
+            and not recent_dispatches(
+                state, event.cid, bounded, persona=str(event.persona_id or ""), now=now
+            )
         ):
             add_query_part(bounded[-1]["content"].split("<system_reminder>", 1)[0])
         add_query_part(memory_query_context)
@@ -4583,8 +4587,9 @@ class AutonomousCompanion(Star):
         )
         # The same conversation, persona and user preferences inform both stages.
         # Work records are added separately, once the model chooses to do work.
+        persona_id = str(getattr(event, "persona_id", "") or "")
         context_text = (
-            dispatched_context(state, event.cid, history)
+            dispatched_context(state, event.cid, history, persona=persona_id)
             + (
                 (
                     f"拾光印象（核心记忆、经历与观点）：\n{memory or '本次无可用记忆'}\n"
@@ -4625,7 +4630,6 @@ class AutonomousCompanion(Star):
         if extra := str(self.config.get("extra_prompt") or "").strip():
             context_text += f"行为偏好：{extra[:6000]}\n"
         system_base = f"{persona.get('prompt', '')}\n{REAL_TIME_RULES}\n{AUTONOMOUS_DIALOGUE_PROMPT}"
-        persona_id = str(getattr(event, "persona_id", "") or "")
         personal = personal_snapshot(
             state.get("inner_life"), event.cid, persona_id, now
         )
@@ -6595,7 +6599,7 @@ class AutonomousCompanion(Star):
             event.state,
             "dispatch_attempt",
             text,
-            str((event.state.get("last_turn") or {}).get("trigger", "")),
+            dispatch_source(event),
         )
         count(self, event.state, "messages")
         if outcome is not None:
@@ -6681,7 +6685,7 @@ class AutonomousCompanion(Star):
             event.state,
             "dispatched",
             text,
-            str((event.state.get("last_turn") or {}).get("trigger", "")),
+            dispatch_source(event),
         )
         await self.save()
         manager = self.context.conversation_manager
@@ -6978,14 +6982,56 @@ class AutonomousCompanion(Star):
                     or getattr(event, "persona_id", "")
                     or ""
                 )
+                now = datetime.now().astimezone()
                 background = return_context(
-                    state, cid, persona_id, datetime.now().astimezone()
+                    state, cid, persona_id, now
+                ) + dispatched_context(
+                    state,
+                    cid,
+                    getattr(req, "contexts", ()),
+                    persona=persona_id,
+                    now=now,
+                    ordinary=True,
                 )
                 if background:
                     req.system_prompt = (req.system_prompt or "") + "\n" + background
                 event.set_extra("autonomous_reply_cid", cid)
             self.busy[umo] = time.time() + 600
             event.set_extra("autonomous_chat_revision", self.revisions.get(umo, 0))
+
+    @filter.on_agent_begin(priority=-1000)
+    async def begin_search_view(self, event: AstrMessageEvent, run_context) -> None:
+        """Fold settled incidental search output only for the current private request."""
+        cid = event.get_extra("autonomous_reply_cid")
+        if (
+            not cid
+            or event.get_extra("autonomous_companion")
+            or not self.config.get("enabled", True)
+            or event.unified_msg_origin not in self.target_origins()
+        ):
+            return
+        state = self.states.get(event.unified_msg_origin)
+        if not state or state.get("last_inbound_cid") not in (None, "", cid):
+            return
+        persona_id = str(
+            event.get_extra("_trace_persona_id")
+            or getattr(event, "persona_id", "")
+            or ""
+        )
+        try:
+            attach_search_view(event, run_context, state, cid, persona_id)
+        except Exception as exc:
+            self.logger.debug(
+                "Keeping the original search history: %s", type(exc).__name__
+            )
+
+    @filter.on_agent_done(priority=1000)
+    async def end_search_view(
+        self, event: AstrMessageEvent, run_context, response
+    ) -> None:
+        """Drop the private turn's reader on success, error or cancellation."""
+        if event.get_extra("autonomous_reply_cid"):
+            detach_search_view(event, run_context)
 
     @filter.llm_tool(name="autonomous_task_control")
     async def autonomous_task_control(

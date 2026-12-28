@@ -410,6 +410,10 @@ _TRIGGER_LABELS = {
     "speak": "到点开口",
     "continuation": "续行",
     "event": "外部事件",
+    "morning_report": "早报",
+    "outbox": "手动投递",
+    "manual": "手动任务",
+    "plugin": "插件发送",
 }
 
 
@@ -803,12 +807,9 @@ async def memory_sample(owner, umo: str, query: str = "") -> dict:
         bridge = owner.memory_bridge(shim)
     except Exception as exc:
         return {"结论": "选择记忆插件失败：" + type(exc).__name__}
-    if (
-        not plugin_set_resolved
-        and str(state.get("perspective_memory_status", "")).startswith(
-            "无法确认当前会话的插件范围"
-        )
-    ):
+    if not plugin_set_resolved and str(
+        state.get("perspective_memory_status", "")
+    ).startswith("无法确认当前会话的插件范围"):
         return {
             "提供者": "拾光印象",
             "接口": state.get("perspective_memory_status", ""),

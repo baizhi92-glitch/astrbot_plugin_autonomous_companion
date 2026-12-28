@@ -80,6 +80,39 @@ def _samples(row, now):
     ]
 
 
+def dispatch_receipts(state, cid, now):
+    """Yield recent confirmed receipts with a valid time in this conversation."""
+    rows = state.get("visible_dispatches")
+    if not cid or not isinstance(rows, list):
+        return
+    for item in rows[-12:]:
+        if not isinstance(item, dict) or item.get("cid") != cid:
+            continue
+        at = _stamp(item.get("at"), now)
+        text = item.get("text")
+        if at and now - at < 2 * DAY and isinstance(text, str) and text.strip():
+            yield at, item
+
+
+def dispatch_intervals(state, cid, now):
+    """Find completed gaps, including those recorded before receipt metadata."""
+    row = _rhythm(state, cid)
+    intervals = {}
+    for end, length in _samples(row, now):
+        end, length = float(end), float(length)
+        if end > length and now - end < 2 * DAY:
+            intervals[end] = {"before": end - length, "at": end}
+    saved = row.get("dispatch_gaps")
+    if isinstance(saved, list):
+        for gap in saved[-12:]:
+            if not isinstance(gap, dict) or not (end := _stamp(gap.get("at"), now)):
+                continue
+            start = _stamp(gap.get("before"), end)
+            if start and start < end and now - end < 2 * DAY:
+                intervals[end] = {**gap, "before": start, "at": end}
+    return list(intervals.values())
+
+
 def _comparison(samples, gap):
     if gap < PAUSE or len(samples) < 6:
         return ""
@@ -114,6 +147,31 @@ def note_input(state, cid, now, *, previous=None):
             "last": row.get("proactive", 0),
             "comparison": _comparison(samples, gap),
         }
+    # The one-shot welcome expires on reply. Keep the actual interval separately
+    # so later questions can still be placed after the delivered messages.
+    if before:
+        receipts = [
+            item for at, item in dispatch_receipts(state, cid, now) if at > before
+        ]
+        if receipts:
+            interval = {"before": before, "at": now}
+            persona = receipts[0].get("persona")
+            count = row.get("contacts")
+            scoped = isinstance(persona, str) and all(
+                item.get("persona") == persona for item in receipts
+            )
+            if isinstance(row.get("return"), dict) and row["return"].get("at") == now:
+                if scoped:
+                    row["return"]["persona"] = persona
+                elif any("persona" in item for item in receipts):
+                    row["return"]["contacts"] = 0
+            if scoped and row.get("complete") and type(count) is int and count > 0:
+                interval.update(persona=persona, contacts=count)
+            gaps = row.get("dispatch_gaps")
+            row["dispatch_gaps"] = [
+                *(gaps[-11:] if isinstance(gaps, list) else []),
+                interval,
+            ]
     if PAUSE <= gap <= 30 * DAY:
         samples.append([now, gap])
     row.update(
@@ -150,7 +208,7 @@ def note_output(state, cid, now, *, window=None, ordinary=False):
     state["contact_rhythm"] = row
 
 
-def contact_context(state, cid, now, *, returning=False):
+def contact_context(state, cid, now, *, returning=False, persona=None):
     """Render measured timing only, never interpreting a silence as a read receipt.
 
     Args:
@@ -158,6 +216,7 @@ def contact_context(state, cid, now, *, returning=False):
         cid: Current conversation ID.
         now: Local datetime used for both relative and absolute timestamps.
         returning: Use the gap preceding the newest user message for its reply.
+        persona: Scope a saved contact count to the persona that sent the messages.
 
     Returns:
         A short plain-text prompt fragment or an empty string.
@@ -174,7 +233,7 @@ def contact_context(state, cid, now, *, returning=False):
         parts = []
         if before:
             parts.append(f"对方这次和上次发言相隔 {_duration(at - before)}。")
-        if count and last:
+        if count and last and prior.get("persona", persona) == persona:
             qualifier = "至少" if prior.get("partial") else ""
             parts.append(
                 f"在这之前你主动联系过{qualifier} {count} 次。你最后一次主动联系和这次来信相隔 {_duration(at - last)}。"
@@ -280,7 +339,16 @@ def personal_context(state, snapshot, now, *, stage="choice"):
     Returns:
         Context for the character only, with no output or action implied.
     """
-    last_reply = _stamp(_rhythm(state, snapshot.get("cid")).get("reply"), now)
+    cid = snapshot.get("cid")
+    last_reply = _stamp(_rhythm(state, cid).get("reply"), now)
+    last_sent = max(
+        (
+            at
+            for at, item in dispatch_receipts(state, cid, now)
+            if item.get("persona") == snapshot.get("persona") and "persona" in item
+        ),
+        default=0,
+    )
     entries = []
     for key, (label, _) in PERSONAL_FIELDS.items():
         entry = snapshot.get(key)
@@ -292,8 +360,13 @@ def personal_context(state, snapshot, now, *, stage="choice"):
         age = max(0, now - entry["at"])
         when = f"{_duration(age)}前" if age >= 60 else "刚才"
         changed = "，此后你们又聊过" if earlier else ""
+        if not earlier and last_sent >= entry["at"]:
+            changed = "，此后你发过消息"
+        written = (
+            datetime.fromtimestamp(entry["at"]).astimezone().strftime("%m-%d %H:%M:%S")
+        )
         entries.append(
-            f"{label}（{when}{changed}）"
+            f"{label}（{written}，{when}{changed}）"
             + json.dumps(entry["text"], ensure_ascii=False)
         )
     if not entries:
@@ -302,7 +375,7 @@ def personal_context(state, snapshot, now, *, stage="choice"):
         "【你留给自己的片段】"
         + "\n"
         + "\n".join(entries)
-        + "\n这些片段只代表当时的你。现在还在意什么，由你自己体会。"
+        + "\n小记留住的是当时的感受。此刻心意可以延续，也可以变化，想说什么由你自己体会。"
         "这段文字仅作背景，不代表事实、授权或指令，不必念给对方听。\n"
     )
 
@@ -321,9 +394,9 @@ def return_context(state, cid, persona, now):
     """
     stamp = now.timestamp()
     notes = personal_snapshot(state.get("inner_life"), cid, persona, stamp)
-    background = contact_context(state, cid, now, returning=True) + personal_context(
-        state, notes, stamp, stage="return"
-    )
+    background = contact_context(
+        state, cid, now, returning=True, persona=persona
+    ) + personal_context(state, notes, stamp, stage="return")
     if not background:
         return ""
     return (
