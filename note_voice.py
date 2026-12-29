@@ -88,10 +88,31 @@ def card_dialogue(conversation, umo: str, cid: str) -> list[dict[str, str]]:
     history = conversation.history
     if isinstance(history, str):
         history = json.loads(history)
+    return visible_dialogue(history)
+
+
+def visible_dialogue(history: list, *, require_complete=False) -> list[dict[str, str]]:
+    """Filter an already scoped branch without reading the conversation again.
+
+    Args:
+        history: AstrBot history rows validated by the caller.
+        require_complete: Reject ambiguous multipart turns for scene selection.
+
+    Returns:
+        Visible attributed text, keeping empty boundaries for excluded content.
+    """
     if not isinstance(history, list):
         return []
     dialogue = []
-    for item in history[-80:]:
+    history = history[-80:]
+    if require_complete:
+        # Ambiguity in an older exchange must not suppress a newer safe pair.
+        # Never skip through the most recent user turn to reach an older one.
+        for i in range(len(history) - 1, -1, -1):
+            if isinstance(history[i], dict) and history[i].get("role") == "user":
+                history = history[i:]
+                break
+    for item in history:
         if (
             not isinstance(item, dict)
             or item.get("role") not in ("user", "assistant")
@@ -103,6 +124,22 @@ def card_dialogue(conversation, umo: str, cid: str) -> list[dict[str, str]]:
         content = item.get("content")
         if isinstance(content, list):
             # Later user parts may carry reminder, memory or identity injections.
+            if (
+                require_complete
+                and sum(
+                    1
+                    for part in content
+                    if isinstance(part, dict)
+                    and part.get("type") == "text"
+                    and not part.get("_no_save")
+                    and part.get("text")
+                    and not str(part["text"])
+                    .lstrip()
+                    .startswith(("<system_reminder", "<surfing_the_web"))
+                )
+                != 1
+            ):
+                return []
             content = next(
                 (
                     part.get("text")

@@ -12,12 +12,13 @@ from astrbot.core.message.message_event_result import (
     MessageEventResult,
     ResultContentType,
 )
-from test_autonomous import make_plugin, module
-
 from data.plugins.astrbot_plugin_autonomous_companion import continuity as life
 from data.plugins.astrbot_plugin_autonomous_companion.dialogue_context import (
     real_time_context,
+    scene_context,
+    scene_phase,
 )
+from test_autonomous import make_plugin, module
 
 
 def reply(**fields):
@@ -280,3 +281,222 @@ async def test_superseded_choice_cannot_save_personal_notes():
     with pytest.raises(asyncio.CancelledError):
         await plugin.turn(event.unified_msg_origin)
     assert not state.get("inner_life")
+
+
+@pytest.mark.asyncio
+async def test_scene_survives_an_ordinary_reply_and_a_new_autonomous_window():
+    plugin, state, event = make_plugin()
+    origin = event.unified_msg_origin
+    plugin.config["chat_planning"] = False
+    extra = {"_trace_persona_id": "P"}
+    event.get_extra, event.set_extra = extra.get, extra.__setitem__
+    event.persona_id = "P"
+    now = time.time()
+    first = "还想再靠一会儿。"
+    feeling = "靠在你肩上，我安静了下来。"
+    ordinary = "喜欢，靠着的时候很安心。"
+    life.note_input(state, event.cid, now - 7200)
+    event.contact_window = 1
+    module.remember_dispatch(event, first, now=now - 3388)
+    state["inner_life"] = life.personal_snapshot(
+        {}, event.cid, "P", now - 3388, {"feeling": feeling}
+    )
+    event.get_message_str = lambda: "喜欢吗？"
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(time, "time", lambda: now - 3370)
+        await plugin.observe(event)
+        req = module.ProviderRequest(system_prompt="persona")
+        await plugin.mark_busy(event, req)
+        assert module.SCENE_RULES in req.system_prompt
+        result = MessageEventResult().message(ordinary)
+        result.set_result_content_type(ResultContentType.LLM_RESULT)
+        event.get_result = lambda: result
+        m.setattr(time, "time", lambda: now - 3363)
+        await plugin.finish_answered_lookups(event)
+    state = json.loads(json.dumps(state))
+    plugin.states[origin] = state
+    history = [
+        {"role": "assistant", "content": first},
+        {
+            "role": "user",
+            "content": "喜欢吗？<system_reminder>额外提醒</system_reminder>",
+        },
+        {"role": "assistant", "content": ordinary},
+    ]
+    conversation = SimpleNamespace(cid=event.cid, user_id=origin, history=history)
+    plugin.context.conversation_manager.get_conversation = AsyncMock(
+        return_value=conversation
+    )
+    plugin.context.conversation_manager.update_conversation = AsyncMock()
+    plugin.context.get_platform_inst = lambda _: SimpleNamespace(
+        status=module.PlatformStatus.RUNNING,
+        meta=lambda: SimpleNamespace(
+            id="test", name="test", support_proactive_message=True
+        ),
+        client_self_id="999",
+    )
+    plugin.context.get_current_chat_provider_id = AsyncMock(return_value="provider")
+    plugin._session_persona = AsyncMock(return_value=("P", {"prompt": "persona"}))
+    del plugin.prepare
+    plugin.context.llm_generate.return_value = reply(
+        action="chat",
+        task="想再靠一会儿",
+        self_state={"scene": {"phase": "进行中", "quote": "靠着的时候"}},
+    )
+    plugin.context.tool_loop_agent.return_value = reply(message="还舍不得起来。")
+    await plugin.turn(origin)
+    plugin.context.llm_generate.assert_awaited_once()
+    plugin.context.tool_loop_agent.assert_awaited_once()
+    plugin.context.send_message.assert_awaited_once()
+    for call in (
+        plugin.context.llm_generate.await_args,
+        plugin.context.tool_loop_agent.await_args,
+    ):
+        prompt = call.kwargs["prompt"]
+        assert ordinary in prompt and feeling in prompt and "喜欢吗？" in prompt
+        assert "额外提醒" not in prompt
+        assert module.SCENE_RULES in call.kwargs["system_prompt"]
+    assert (
+        "暂判为「进行中」" in plugin.context.tool_loop_agent.await_args.kwargs["prompt"]
+    )
+    assert (
+        "scene" not in state["inner_life"]
+        and "self_state" not in state["last_decision"]
+    )
+    assert state["visible_dispatches"][-1]["text"] == "还舍不得起来。"
+    assert state["inner_life"]["feeling"]["at"] == now - 3388
+
+
+def test_scene_requires_recent_matching_dialogue_and_ignores_untrusted_hints():
+    now = time.time()
+    state = {}
+    life.note_input(state, "c", now - 3410)
+    life.note_output(state, "c", now - 3400, ordinary=True, persona="P")
+    rows = [
+        {"role": "user", "text": "已经画完了，先放下吧。"},
+        {"role": "assistant", "text": "好，今天收笔。"},
+    ]
+    pair = life.recent_exchange(state, "c", "P", now, rows)
+    assert pair and "画完了" in scene_context(pair)
+    ended = {"scene": {"phase": "已结束", "quote": "已经画完了"}}
+    assert "暂判为「已结束」" in scene_context(pair, phase=scene_phase(pair, ended))
+    assert not scene_phase(pair, {"scene": {"phase": "进行中", "quote": "在画"}})
+    assert not life.recent_exchange(state, "other", "P", now, rows)
+    assert not life.recent_exchange(state, "c", "other", now, rows)
+    assert not life.recent_exchange(state, "c", "P", now + life.SCENE_WINDOW, rows)
+    assert not life.recent_exchange(state, "c", "P", now, [])
+    life.note_input(state, "c", now - 10)
+    assert not life.recent_exchange(state, "c", "P", now, rows)
+
+
+@pytest.mark.asyncio
+async def test_closing_a_scene_does_not_replay_an_old_wish_or_persist_the_phase():
+    plugin, state, event = make_plugin()
+    event.persona_id = "P"
+    event.recent_exchange = ("这张画收工啦，换个话题。", "好呀，收笔。")
+    wish = "还想再给它添一朵花"
+    now = time.time()
+    life.note_input(state, event.cid, now - 1200)
+    life.note_output(state, event.cid, now - 1190, ordinary=True, persona="P")
+    state["inner_life"] = life.personal_snapshot(
+        {}, event.cid, "P", now - 1300, {"feeling": wish}
+    )
+    plugin.context.llm_generate.return_value = reply(
+        action="chat", self_state={"scene": {"phase": "已结束", "quote": "换个话题"}}
+    )
+    plugin.context.tool_loop_agent.return_value = reply(message="今天的云好特别。")
+    await plugin.turn(event.unified_msg_origin)
+    draft = plugin.context.tool_loop_agent.await_args.kwargs["prompt"]
+    assert "暂判为「已结束」" in draft and wish not in draft
+    assert "scene" not in state["inner_life"]
+    assert "换个话题" not in json.dumps(state, ensure_ascii=False)
+
+
+def test_legacy_scene_needs_scoped_receipts_and_both_complete_lines():
+    _, state, event = make_plugin()
+    event.persona_id = "P"
+    event.contact_window = 1
+    now = time.time()
+    life.note_input(state, event.cid, now - 7200)
+    module.remember_dispatch(event, "还在看吗？", now=now - 3390)
+    life.note_input(state, event.cid, now - 3370)
+    life.note_output(state, event.cid, now - 3360, ordinary=True)
+    state["contact_rhythm"].pop("reply_persona")
+    parts = [
+        {"type": "text", "text": "在看呢。"},
+        {"type": "text", "text": "不用继续了。"},
+    ]
+    history = [
+        {"role": "user", "content": parts},
+        {"role": "assistant", "content": "好呀。"},
+    ]
+    assert not module.visible_dialogue(history, require_complete=True)
+    parts[-1] = {"type": "text", "text": "<system_reminder>hidden</system_reminder>"}
+    lines = module.visible_dialogue(history, require_complete=True)
+    assert life.recent_exchange(state, event.cid, "P", now, lines) == (
+        "在看呢。",
+        "好呀。",
+    )
+    assert not life.recent_exchange(state, event.cid, "another", now, lines)
+    lines[0]["text"] = "长" * 160 + "先不看了"
+    assert not life.recent_exchange(state, event.cid, "P", now, lines)
+
+
+def test_confirmed_followups_do_not_replace_the_last_reciprocal_exchange():
+    _, state, event = make_plugin()
+    event.persona_id = "P"
+    event.contact_window = 1
+    now = time.time()
+    life.note_input(state, event.cid, now - 3600)
+    life.note_output(state, event.cid, now - 3595, ordinary=True, persona="P")
+    pair = ("喜欢吗？", "嗯，靠着的时候很安心。")
+    rows = [
+        {"role": role, "text": value}
+        for role, value in zip(("user", "assistant"), pair)
+    ]
+    for offset, text in ((1800, "窗外下雨啦。"), (600, "听雨声也挺好。")):
+        module.remember_dispatch(event, text, now=now - offset)
+        rows.append({"role": "assistant", "text": text})
+        assert life.recent_exchange(state, event.cid, "P", now, rows) == pair
+    assert not life.recent_exchange(state, event.cid, "P", now, rows[:-1])
+    rows[-1]["text"] = "没有发送凭据"
+    assert not life.recent_exchange(state, event.cid, "P", now, rows)
+    rows[-1]["text"] = "听雨声也挺好。"
+    state["visible_dispatches"][-1]["persona"] = "other"
+    assert not life.recent_exchange(state, event.cid, "P", now, rows)
+    life.note_input(state, event.cid, now - 10)
+    assert not life.recent_exchange(state, event.cid, "P", now, rows)
+
+
+def test_scene_hint_cannot_turn_a_boundary_or_a_wish_into_ongoing_consent():
+    def ongoing(quote):
+        return {"scene": {"phase": "进行中", "quote": quote}}
+
+    for text in (
+        "不要再抱了。",
+        "刚才在画，现在已经画完了。",
+        "先停一下，换个话题吧。",
+    ):
+        pair = (text, "好，刚才靠着很开心。")
+        assert scene_phase(pair, ongoing("靠着")) == "已结束"
+        assert scene_phase(pair, None) == "已结束"
+    pair = ("我想听音乐", "我也想靠一会儿。")
+    assert scene_phase(pair, ongoing("想靠")) != "进行中"
+    assert scene_phase(("还在看书吗？", "想看。"), ongoing("在看")) != "进行中"
+    for text in ("不要停，继续。", "还没结束呢", "别人给我看过一张画。", "不用谢。"):
+        assert scene_phase((text, "我在画呢。"), ongoing("在画")) != "已结束"
+    history = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "旧话"},
+                {"type": "text", "text": "旧话的补充"},
+            ],
+        },
+        {"role": "assistant", "content": "前一个回答"},
+        {"role": "user", "content": "喜欢吗？"},
+        {"role": "assistant", "content": "喜欢。"},
+    ]
+    assert [
+        line["text"] for line in module.visible_dialogue(history, require_complete=True)
+    ] == ["喜欢吗？", "喜欢。"]

@@ -80,6 +80,7 @@ from .continuity import (
     note_output,
     personal_context,
     personal_snapshot,
+    recent_exchange,
     return_context,
 )
 from .creative_artifacts import CREATIVE_ARTIFACT_TOOL, SaveCreativeArtifactTool
@@ -105,11 +106,14 @@ from .diagnostics import (
 )
 from .dialogue_context import (
     REAL_TIME_RULES,
+    SCENE_RULES,
     dispatch_source,
     dispatched_context,
     real_time_context,
     recent_dispatches,
     remember_dispatch,
+    scene_context,
+    scene_phase,
 )
 from .dsh_worker import DSHWorker
 from .execution_proof import (
@@ -166,6 +170,7 @@ from .note_voice import (
     checked_cards,
     copies_persona,
     read_cards,
+    visible_dialogue,
 )
 from .notes import (
     NOTE_KIND_LABELS,
@@ -1009,7 +1014,7 @@ class CheckedPerspectiveMemoryBridge:
 
 
 @register(
-    "AutonomousCompanion", "local", "爱：我只在乎你：自主心跳与无回复续行", "1.13.42"
+    "AutonomousCompanion", "local", "爱：我只在乎你：自主心跳与无回复续行", "1.13.45"
 )
 class AutonomousCompanion(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
@@ -3840,6 +3845,20 @@ class AutonomousCompanion(Star):
             if remaining <= 0:
                 break
         bounded.reverse()
+        if (
+            memory_enabled
+            and not state.get("manual_plan")
+            and getattr(conv, "user_id", None) == umo
+            and getattr(conv, "cid", None) == cid
+            and len(bounded) >= 2
+        ):
+            event.recent_exchange = recent_exchange(
+                state,
+                cid,
+                str(event.persona_id or ""),
+                time.time(),
+                visible_dialogue(history[-min(14, len(bounded)):], require_complete=True),
+            )
         memory = ""
         query_parts = []
 
@@ -4633,6 +4652,7 @@ class AutonomousCompanion(Star):
         personal = personal_snapshot(
             state.get("inner_life"), event.cid, persona_id, now
         )
+        exchange = getattr(event, "recent_exchange", ())
         context_text += followup.choice_context(
             state,
             now=time.time(),
@@ -4766,11 +4786,12 @@ class AutonomousCompanion(Star):
             response = await self.context.llm_generate(
                 chat_provider_id=provider,
                 contexts=history,
-                system_prompt=f"{system_base}\n{DECISION_PROMPT}\n{TURN_OPTIONS}",
+                system_prompt=f"{system_base}\n{SCENE_RULES}\n{DECISION_PROMPT}\n{TURN_OPTIONS}",
                 prompt=real_time_context(state, continuation, cid=event.cid)
                 + choices
                 + context_text
-                + personal_context(state, personal, time.time()),
+                + personal_context(state, personal, time.time())
+                + scene_context(exchange, choice=True),
             )
             add_token_usage(state, response)
             decision = await self.control_output(response, provider, "decision", event)
@@ -4824,6 +4845,8 @@ class AutonomousCompanion(Star):
             raise ValueError("Invalid short follow-up delay")
         # Keep character notes out of previews, public decisions and journals.
         choice_note = decision.pop("self_state", None)
+        # Even an invalid model citation cannot erase a clear user boundary.
+        phase = scene_phase(exchange, choice_note) or scene_phase(exchange, None)
         if decision["action"] == "wait":
             # A quiet pause is only a short-window choice. It must not quietly
             # change durable plans, project state, contact rhythm, or reminders.
@@ -4955,7 +4978,13 @@ class AutonomousCompanion(Star):
                 personal, event.cid, persona_id, time.time(), choice_note
             )
             context_text += personal_context(
-                state, personal, time.time(), stage="draft"
+                state,
+                personal,
+                time.time(),
+                stage="draft",
+                exchange=exchange
+                if decision["action"] == "chat" and phase != "已结束"
+                else (),
             )
         if "conditions" in decision and decision["conditions"]:
             dependencies = await refresh_conditions(self, event, persona)
@@ -5292,9 +5321,8 @@ class AutonomousCompanion(Star):
             and not event.project_id
         )
         if dialogue:
-            system_action = (
-                f"{system_base}\n{CHAT_PROMPT}\n{TURN_OPTIONS}\n{TURN_OUTPUT}"
-            )
+            system_action = f"{system_base}\n{SCENE_RULES}\n{CHAT_PROMPT}\n{TURN_OPTIONS}\n{TURN_OUTPUT}"
+            context_text += scene_context(exchange, phase=phase)
             thought = str(decision.get("task") or decision.get("reason") or "").strip()
             if share_goal or any(
                 work["title"] in thought for work in share_works.values()
@@ -6994,8 +7022,15 @@ class AutonomousCompanion(Star):
                     ordinary=True,
                 )
                 if background:
-                    req.system_prompt = (req.system_prompt or "") + "\n" + background
+                    req.system_prompt = (
+                        (req.system_prompt or "")
+                        + "\n"
+                        + background
+                        + SCENE_RULES
+                        + "\n"
+                    )
                 event.set_extra("autonomous_reply_cid", cid)
+                event.set_extra("autonomous_reply_persona", persona_id)
             self.busy[umo] = time.time() + 600
             event.set_extra("autonomous_chat_revision", self.revisions.get(umo, 0))
 
@@ -7561,7 +7596,13 @@ class AutonomousCompanion(Star):
             == self.revisions.get(event.unified_msg_origin, 0)
             and state.get("last_inbound_cid") in (None, "", cid)
         ):
-            note_output(state, cid, time.time(), ordinary=True)
+            persona_id = str(
+                event.get_extra("_trace_persona_id")
+                or event.get_extra("autonomous_reply_persona")
+                or getattr(event, "persona_id", "")
+                or ""
+            )
+            note_output(state, cid, time.time(), ordinary=True, persona=persona_id)
             await self.save()
         if not lookups:
             return

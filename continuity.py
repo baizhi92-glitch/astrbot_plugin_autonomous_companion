@@ -6,6 +6,7 @@ from datetime import datetime
 
 DAY = 86400
 PAUSE = 30 * 60
+SCENE_WINDOW = 3 * 3600
 PERSONAL_FIELDS = {
     "feeling": ("心情", 3 * DAY),
     "interest": ("在意的想法", 14 * DAY),
@@ -180,7 +181,7 @@ def note_input(state, cid, now, *, previous=None):
     state["contact_rhythm"] = row
 
 
-def note_output(state, cid, now, *, window=None, ordinary=False):
+def note_output(state, cid, now, *, window=None, ordinary=False, persona=""):
     """Record a visible send. Segments and short follow-ups share one contact.
 
     Args:
@@ -189,12 +190,15 @@ def note_output(state, cid, now, *, window=None, ordinary=False):
         now: Submission timestamp in Unix seconds.
         window: Stable ID of an autonomous window, absent for other sends.
         ordinary: Whether this is a normal reply to a real user message.
+        persona: Persona that delivered the ordinary reply, if known.
     """
     if not cid:
         return
     row = _rhythm(state, cid)
     row.update(cid=cid, sent=now)
     if ordinary:
+        row["previous_reply"] = row.get("reply", 0)
+        row["reply_persona"] = persona
         row["reply"] = now
         row.pop("return", None)
     if window:
@@ -327,7 +331,65 @@ def personal_snapshot(previous, cid, persona, now, change=None):
     return {"cid": cid, "persona": persona, **kept} if kept else {}
 
 
-def personal_context(state, snapshot, now, *, stage="choice"):
+def recent_exchange(state, cid, persona, now, dialogue):
+    """Select the last answered private exchange for this turn only.
+
+    Args:
+        state: Private target whose deliveries were confirmed by the platform.
+        cid: Current conversation ID.
+        persona: Persona receiving this request.
+        now: Current Unix timestamp.
+        dialogue: Visible, filtered turns from this conversation's active branch.
+
+    Returns:
+        Short attributed quotes, or an empty tuple if the scope or order is unclear.
+    """
+    row = _rhythm(state, cid)
+    reply = _stamp(row.get("reply"), now)
+    inbound = _stamp(row.get("inbound"), now)
+    if not persona or not (0 < inbound <= reply and now - reply < SCENE_WINDOW):
+        return ()
+    if "reply_persona" in row:
+        if row["reply_persona"] != persona:
+            return ()
+    elif not any(
+        gap["at"] == inbound and gap.get("persona") == persona
+        for gap in dispatch_intervals(state, cid, now)
+    ):
+        # Older installations recorded a scoped gap but no reply persona.
+        return ()
+    if len(dialogue) < 2:
+        return ()
+    # Only step over *confirmed* messages we sent after the ordinary reply.
+    # Unmatched history, a persona switch or a missing receipt breaks the chain.
+    sent = _stamp(row.get("sent"), now)
+    end = len(dialogue)
+    if sent > reply:
+        tail = [
+            (at, item) for at, item in dispatch_receipts(state, cid, now) if at > reply
+        ]
+        if not tail or tail[-1][0] != sent or end < len(tail) + 2:
+            return ()
+        for _, item in reversed(tail):
+            line = dialogue[end - 1]
+            if (
+                item.get("persona") != persona
+                or line["role"] != "assistant"
+                or not line["text"]
+                or " ".join(item["text"].split()) != line["text"]
+            ):
+                return ()
+            end -= 1
+    question, answer = dialogue[end - 2 : end]
+    if question["role"] != "user" or answer["role"] != "assistant":
+        return ()
+    # Do not shorten a correction by cutting off its final clause.
+    if any(not part["text"] or len(part["text"]) > 160 for part in (question, answer)):
+        return ()
+    return (question["text"], answer["text"])
+
+
+def personal_context(state, snapshot, now, *, stage="choice", exchange=()):
     """Format scoped character notes as dated background, separate from tasks.
 
     Args:
@@ -335,6 +397,7 @@ def personal_context(state, snapshot, now, *, stage="choice"):
         snapshot: Filtered snapshot from personal_snapshot.
         now: Unix timestamp for the current request.
         stage: Autonomous choice, message drafting or ordinary return.
+        exchange: Recent confirmed dialogue shared by choice and drafting.
 
     Returns:
         Context for the character only, with no output or action implied.
@@ -355,7 +418,16 @@ def personal_context(state, snapshot, now, *, stage="choice"):
         if not entry or (stage == "draft" and key == "interest"):
             continue
         earlier = entry["at"] <= last_reply
-        if earlier and stage != "choice":
+        if (
+            earlier
+            and stage != "choice"
+            and not (
+                stage == "draft"
+                and exchange
+                and now - entry["at"] < SCENE_WINDOW
+                and entry["at"] > _stamp(_rhythm(state, cid).get("previous_reply"), now)
+            )
+        ):
             continue
         age = max(0, now - entry["at"])
         when = f"{_duration(age)}前" if age >= 60 else "刚才"
