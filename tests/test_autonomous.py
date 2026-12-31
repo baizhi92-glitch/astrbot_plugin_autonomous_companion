@@ -1694,6 +1694,35 @@ async def test_dispatch_appends_assistant_only_and_records_memory():
 
 
 @pytest.mark.asyncio
+async def test_only_the_current_dispatch_carries_the_rolling_read_binding():
+    plugin, state, event = make_plugin()
+    event.owner = plugin
+    event.message_obj = SimpleNamespace(message_id="event")
+    event.memory_turn_key = "turn"
+    event.persona_id = "persona"
+    event.get_platform_name = lambda: "test"
+    event.send = module.AutonomousEvent.send.__get__(event)
+    plugin.context.conversation_manager.get_conversation = AsyncMock(return_value=None)
+    bridge = SimpleNamespace(
+        capabilities={"rolling_context"}, record_visible_turn=AsyncMock(return_value=1)
+    )
+    event.memory_read_bridge = event.memory_write_bridge = bridge
+    state["pending_message"] = {
+        "content": "earlier",
+        "saved_at": time.time(),
+        "expires_at": time.time() + 300,
+    }
+    await plugin.flush_pending_message(state, event)
+    await plugin.deliver(event, module.MessageChain().message("current"))
+    event.memory_read_bridge = None
+    await plugin.deliver(event, module.MessageChain().message("fallback"))
+    receipts = [call.kwargs for call in bridge.record_visible_turn.await_args_list]
+    assert [r["content"] for r in receipts] == ["earlier", "current", "fallback"]
+    assert [r["metadata"]["thread_current"] for r in receipts] == [False, True, False]
+    assert all(r["metadata"]["turn_key"] == "turn" for r in receipts)
+
+
+@pytest.mark.asyncio
 async def test_budget_wrapper_with_real_astrbot_executor():
     plugin, state, event = make_plugin()
     event.get_result = lambda: None
