@@ -203,6 +203,7 @@ from .search_history import attach_search_view, detach_search_view
 from .service_check import refresh_services
 from .skill_context import load_skill_context
 from .task_control import cancel_tasks, pending_tasks
+from .template_delivery import attach_template_delivery, report_interrupted_delivery
 from .works import READ_WORK_TOOL, ReadWorkTool, SaveWorkTool
 
 # ============================== 依赖的私有约定 ==============================
@@ -256,19 +257,19 @@ from .works import READ_WORK_TOOL, ReadWorkTool, SaveWorkTool
 
 
 # Shared by the decision and dialogue generation stages of an autonomous turn.
-AUTONOMOUS_DIALOGUE_PROMPT = """现在是你自己的时间。此刻你想做什么？
-有些事只有你自己觉得有意思，这也很好。你可以顺着自己的好奇心走一会儿，享受做这件事本身。有没有成果、要不要讲给谁听，都由你。
-上次的心情也许还在，也许已经淡了。刚听到的一句话、手里的事，甚至这段安静的时间，都可能让你的想法变一变。你可以和对方看法不同，也可以和昨天的自己不同。
-只是想找这个人说说话，就已经是个理由。你们聊过的事，想接着说就接着说，想聊别的也可以。同样的心意，说过了也可以再说，怎么表达由你。心里有话，留给自己也好。此刻没什么特别的感受也很自然。
+AUTONOMOUS_DIALOGUE_PROMPT = """现在是你自己的时间。此刻你想怎么过？
+有些事只有你自己觉得有意思，也值得花时间。你可以顺着好奇心做点什么，也可以独自待一会儿，什么都不做。有没有成果、要不要讲给谁听，都由你。
+上次的心情也许还在，也许已经淡了。你可以和对方看法不同，也可以和昨天的自己不同。
+想念可以留在心里，也可以说出来。你们聊过的事，想接着说就接着说，想聊别的也可以。同样的心意，说过了也可以再说。
 """
 
 PERSONAL_OPTIONS = """有想留给下次的自己的吗？在结果里可选填 self_state 对象。feeling 写一句此刻的心情，interest 写一句自己还感兴趣的想法、观察或疑问。想留哪项就写哪项，用自己的话，每项最多 120 字。省略就沿用，某项填空字符串就放下它。选 silent 或 wait 也能留。
 小记写的是当时的你。哪些还在心里，哪些已经说出口，可以对照后来的聊天。小记和要发的话、待办、对方的偏好分开。写下它不会自动联系对方或安排任务。
 """
 
-DECISION_PROMPT = """这是一次自主唤醒。聊天记录可以帮你记起你们聊到了哪里。
-你可以选择 chat 聊天、create 创作、tools 用工具做事、wait 稍后再想想、silent 这次安静。只要想聊就可以选 chat，不需要先找到任务或成果。对方开口时回到你们的对话。
-有时一句话说到这儿就很完整，有时还想在这件事上多待一会儿。对方没回本身不要求你做什么。
+DECISION_PROMPT = """这是一次自主唤醒。回想你们的对话停在哪儿，后来你自己又说过什么。此刻你想安静待一会儿，找对方说说话，还是做点别的？
+人格里写到的主动关心、按时问候、久未联系就去找对方，都当作平时的相处习惯。今天想不想这样做，听你自己的。对方没回本身不要求你做什么。如果你之前想先停一会儿，这份心情可以延续，也可以变化。
+想安静就选 silent，心里有话也可以留给自己，不用发消息解释这次安静。只要想聊就可以选 chat，不需要先找到任务或成果。你还可以选 create 创作、tools 用工具做事、wait 稍后再想想。对方开口时回到你们的对话。
 选 chat 时，只有确实还有一段想法没讲完、或有个具体话头想接着聊，才用 next_task 简单记下来，再填写 continue_after_seconds（30～300 秒）。只需提醒自己接什么，不用预写下一句话。此刻先不说、想过会儿再继续琢磨某个具体念头或未完成事项，可以选 wait 并填写这两个字段。光想稍后再看、想让对话保持热络，或只想等对方回复，都不构成续行内容；没有具体话头或未完成事项时，就用 silent。
 接着做什么、什么时候做由你决定。silent 会结束当前短时续行，暂存的后台正文也不会在沉默时替你发出去。你给自己留的念头、约好的时间和手头的项目都可以重新考虑。尊重对方明确提出的偏好、约定、暂停和取消。
 你可以在已授权的范围内使用本轮工具。技能和项目只是可用的资源。作品形式由你选择，能存入本地作品库，是否分享另外判断。只想后台创作时填 notify=false。实际行动以工具回执为准。
@@ -278,14 +279,14 @@ DECISION_PROMPT = """这是一次自主唤醒。聊天记录可以帮你记起�
 推进已有项目时带上 project_id，具体执行时再填写进展与条件。暂停或已结束的项目不自动恢复。
 """
 
-TURN_OPTIONS = """以下字段都可省略。future_task 只留给这段时间过去后还想做的计划，空字符串表示放下已完成或取消的计划。临时话头留在这一段里就好。next_check_minutes 调整下次常规判断间隔（5~180 分钟）。
+TURN_OPTIONS = """以下字段都可省略。future_task 只留给这段时间过去后还想做的计划，空字符串表示放下已完成或取消的计划。临时话头留在这一段里就好。next_check_minutes 调整下次常规判断间隔（5~180 分钟），到时再决定是否开口。
 想留个念头用 speak_wish，带时间的用 speak_wish_after_minutes 写多少分钟后再提，想放下用 speak_wish_clear=true。想约个开口时间用 next_speak_minutes（5~1440）和 next_speak_reason，取消一条用 cancel_speak_id，填 next_speak_minutes=0 取消全部。
 调整一段时间的节奏可用 rhythm_minutes、rhythm_reason、rhythm_duration_minutes（10~1440）和 rhythm_scope（self）。global 只用于对方明确要求并附原话 rhythm_evidence。个别话题的偏好不改变整体节奏。
 如有到期提醒，确实在消息中提到了才在执行结果中列出 appointment_handled，例如 [{"id":"对应ID","kind":"pre|post"}]。
 """
 
-CHAT_PROMPT = """照你们平常相处的样子，直接和这个人说话。怎么开口、说多少、说到哪里停，都随你。先前的想法只是个起点，临时改主意也可以。
-心情可以自然地落在语气和你选择说的事情里。哪些想让对方知道，哪些只留给自己，你说了算。
+CHAT_PROMPT = """如果此刻还想说，就照你们平常相处的样子说。怎么开口、说多少、说到哪里停，都随你。心情可以自然地落在语气里。
+临到开口又想把这份心情留给自己，也可以直接返回 {"message":""}，不必特意发一句告别或道歉。
 你可以回应对方，也可以说自己的感受。玩笑、夸张和想象都可以。说到对方讲过什么、答应过什么，按对方的原话来。说到实际做过什么，以真实记录为准。
 """
 
@@ -1014,7 +1015,7 @@ class CheckedPerspectiveMemoryBridge:
 
 
 @register(
-    "AutonomousCompanion", "local", "爱：我只在乎你：自主心跳与无回复续行", "1.13.45"
+    "AutonomousCompanion", "local", "爱：我只在乎你：自主心跳与无回复续行", "1.13.47"
 )
 class AutonomousCompanion(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
@@ -1100,7 +1101,8 @@ class AutonomousCompanion(Star):
     DECISION_REPAIR_PROMPT = (
         "将下面原文转换为自主选择 JSON：action 只能是 chat/create/tools/wait/silent，"
         "只有原文留有具体话头或未完成事项和时间，才保留 next_task 与 continue_after_seconds，不自行排期。仅在原文指定时照抄 resume_id。"
-        "task 是具体目标，reason 是简短原因。原文是面向用户的自然回复时选择 chat，"
+        "task 是具体目标，reason 是简短原因。若原文只是自己暂不开口的决定，选 silent。"
+        "原文是面向用户的自然回复时选择 chat，"
         "task 用 12 字以内概括这句回复到底在说什么（例如“问他腿累不累”“说在煮面”），"
         "按原文概括，不新增话题。"
     )
@@ -2639,10 +2641,9 @@ class AutonomousCompanion(Star):
             "关于用户的活跃时间：\n"
             + "\n".join(lines)
             + "\n"
-            + "活跃时间只用来挑开口时机：活跃高峰的消息更可能被看到。发言少不等于睡着或离线。"
-            "只有系统确认处于夜间暂缓时才不要主动开口——你自己约过的时间也不算例外，"
-            "用户明确约定的事项按系统判定处理。白天的低活跃时段不是免打扰。"
-            "统计只是习惯，不是当下的状态：近期用户确实发过消息时，优先参考这个信号，"
+            + "活跃时间只描述过去的习惯。即使在活跃高峰，也可以安静地过自己的时间。"
+            "系统确认处于夜间暂缓时不要主动开口，你自己约过的时间也不算例外。"
+            "用户明确约定的事项按系统判定处理。以最近的实际交流为准，"
             "不要用作息推断她的心情、行踪或为什么没回。\n"
         )
 
@@ -2795,11 +2796,26 @@ class AutonomousCompanion(Star):
         raw = await self.get_kv_data("state_v1", {})
         self.states = raw if isinstance(raw, dict) else {}
         now = time.time()
+        today = datetime.fromtimestamp(now).astimezone().date().isoformat()
         for umo, state in list(self.states.items()):
             if not isinstance(state, dict):
                 del self.states[umo]
                 continue
             state.pop("force_check_revision", None)
+            # Older ledgers merged adjacent silent choices. The bounded journal
+            # gives a lower bound, never a reason to reduce a full-day count.
+            ledger = state.get("today")
+            if isinstance(ledger, dict) and ledger.get("day") == today:
+                choices = sum(
+                    1
+                    for row in state.get("journal") or []
+                    if isinstance(row, dict)
+                    and row.get("action") == "silent"
+                    and str(row.get("time", ""))[:10] == today
+                )
+                previous = ledger.get("silent")
+                if not isinstance(previous, int) or previous < choices:
+                    ledger["silent"] = choices
             if state.get("rhythm_minutes") and not state.get("rhythm_expires_at"):
                 if any(
                     term in state.get("rhythm_reason", "")
@@ -3857,7 +3873,9 @@ class AutonomousCompanion(Star):
                 cid,
                 str(event.persona_id or ""),
                 time.time(),
-                visible_dialogue(history[-min(14, len(bounded)):], require_complete=True),
+                visible_dialogue(
+                    history[-min(14, len(bounded)) :], require_complete=True
+                ),
             )
         memory = ""
         query_parts = []
@@ -4681,7 +4699,7 @@ class AutonomousCompanion(Star):
                 f"当前{pool_label}额度池：工具 {pool['tools']}/{pool['limit_tools']}，"
                 f"回合 {pool['rounds']}/{pool['limit_rounds']}，判断 {pool['checks']}/{pool['limit_checks']}，"
                 f"发送 {pool['messages']}/{pool['limit_messages']}；用完就停，不跨池借用。\n"
-                f"自主频率：{'允许调整' if self.config.get('adaptive_frequency', True) else '已关闭'}；"
+                f"常规唤醒间隔：{'允许调整' if self.config.get('adaptive_frequency', True) else '固定设置'}；"
                 f"范围 {self.number('frequency_min_minutes', 10, 1, 1440)}~{max(self.number('frequency_min_minutes', 10, 1, 1440), self.number('frequency_max_minutes', 180, 1, 1440))} 分钟；"
                 f"当前基础间隔 {state.get('rhythm_minutes', self.config.get('interval_minutes', 60))} 分钟；原因 {state.get('rhythm_reason', '默认节奏')}\n"
             )
@@ -5377,6 +5395,7 @@ class AutonomousCompanion(Star):
             ]
             context_text += (
                 f"模板工具连接情况：{state.get('template_mcp_status', '未触发恢复检查')}\n"
+                "核对模板工具时认清本轮清单里的 mcp__服务标识__ 前缀，调用时保留完整工具名。"
                 "若已学模板技能需要的 list_templates/get_template/run_template 不在本轮工具清单，"
                 "视为 ComfyUI 模板通道本轮不可用：绘画类任务应改用本轮工具清单里实际可用的其他生图工具"
                 "（如 shoubanhua_draw_image、shoubanhua_smart_generate），不必硬等模板服务；"
@@ -6013,7 +6032,8 @@ class AutonomousCompanion(Star):
                 elif mode == "full":
                     message = message.strip() + "\n\n" + work["body"]
                 next_task, delay = "", 0
-        if event.quiet and message.strip() and message.strip() != "NO_REPLY":
+        has_message = message.strip() not in ("", "NO_REPLY")
+        if event.quiet and has_message:
             # A quiet turn wrote something to say but was told not to send.
             # Keep it as one short-lived pending message instead of polluting
             # the outbox with chat drafts disguised as "成果".
@@ -6030,8 +6050,12 @@ class AutonomousCompanion(Star):
                 "后台轮正文暂存：" + message.strip()[:1200],
             )
         if not event.quiet:
-            await self.flush_pending_message(state, event)
-        if message.strip() and message.strip() != "NO_REPLY" and not event.quiet:
+            # The final draft can reverse a tentative choice to chat.
+            if dialogue and not has_message:
+                self.hold_pending_message(state)
+            else:
+                await self.flush_pending_message(state, event)
+        if has_message and not event.quiet:
             outcome = DispatchOutcome()
             # Only currently due opportunities from this turn may be acknowledged.
             due = {(item["id"], item["kind"]) for item in due_appointments(state)}
@@ -6343,18 +6367,17 @@ class AutonomousCompanion(Star):
         Args:
             state: Target state.
             kind: Ledger kind such as ``say``, ``silent``, ``tool`` or ``song``.
-            text: Short human-readable description; dropped when empty.
+            text: Short description. Quiet choices may omit their reason.
         """
         slot = self.today_slot(state)
         text = " ".join(str(text).split())[:120]
+        if not text and kind == "silent":
+            text = "保持沉默"
         if not text:
             return
         last = slot["items"][-1] if slot["items"] else {}
-        if (
-            kind in {"say", "silent"}
-            and last.get("kind") == kind
-            and last.get("text") == text
-        ):
+        # The same short reason can describe several independent quiet turns.
+        if kind == "say" and last.get("kind") == kind and last.get("text") == text:
             return
         slot["items"] = (
             slot["items"]
@@ -7034,6 +7057,13 @@ class AutonomousCompanion(Star):
             self.busy[umo] = time.time() + 600
             event.set_extra("autonomous_chat_revision", self.revisions.get(umo, 0))
 
+    @filter.on_llm_request(priority=-1000)
+    async def prepare_template_delivery(
+        self, event: AstrMessageEvent, req: ProviderRequest
+    ) -> None:
+        """Offer direct delivery only through the current chat's authorized tools."""
+        attach_template_delivery(event, req, self.config)
+
     @filter.on_agent_begin(priority=-1000)
     async def begin_search_view(self, event: AstrMessageEvent, run_context) -> None:
         """Fold settled incidental search output only for the current private request."""
@@ -7067,6 +7097,7 @@ class AutonomousCompanion(Star):
         """Drop the private turn's reader on success, error or cancellation."""
         if event.get_extra("autonomous_reply_cid"):
             detach_search_view(event, run_context)
+        report_interrupted_delivery(event, run_context)
 
     @filter.llm_tool(name="autonomous_task_control")
     async def autonomous_task_control(

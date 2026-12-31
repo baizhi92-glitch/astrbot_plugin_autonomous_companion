@@ -7206,6 +7206,17 @@ async def test_pending_draft_waits_for_a_speaking_round():
     assert state["pending_message"]["content"] == "之前想说的"
     event.send.assert_not_called()
 
+    # Picking chat is still tentative. An empty final message must not flush a draft.
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text='{"action":"chat"}'
+    )
+    plugin.context.tool_loop_agent.return_value = SimpleNamespace(
+        completion_text='{"message":"","self_state":{"feeling":"想再待一会儿"}}'
+    )
+    await plugin.turn(event.unified_msg_origin)
+    event.send.assert_not_awaited()
+    assert state["pending_message"]["content"] == "之前想说的"
+
     # 下一轮她真的开口，才轮到旧草稿补发。
     state["rounds"] = 0
     plugin.context.llm_generate.return_value = SimpleNamespace(
@@ -7724,6 +7735,45 @@ def test_today_digest_lists_what_the_bot_already_did():
     assert "play_song_by_name×3" in text
     assert "主动开口 1 次" in text and "沉默 1 次" in text
     assert "不要再做第二遍" not in text and "没有新东西就沉默" not in text
+
+
+@pytest.mark.asyncio
+async def test_identical_silent_choices_count_per_turn_and_recover_on_reload():
+    plugin, state, event = make_plugin()
+    plugin.context.llm_generate.return_value = SimpleNamespace(
+        completion_text='{"action":"silent"}'
+    )
+    for _ in range(3):
+        await plugin.turn(event.unified_msg_origin)
+    event.send.assert_not_awaited()
+    plugin.context.tool_loop_agent.assert_not_awaited()
+    assert state["today"]["silent"] == 3
+    assert [item["kind"] for item in state["today"]["items"]] == ["silent"] * 3
+
+    # Older builds coalesced identical summaries. Only today's explicit choices count.
+    state["today"]["silent"] = 1
+    state["today"]["items"] = state["today"]["items"][:1]
+    state["journal"].insert(
+        0, {"time": "2000-01-01T23:00:00+08:00", "action": "silent"}
+    )
+    plugin.journal(state, "night_silent", "quiet hour")
+    plugin.journal(state, "wait", "short follow-up")
+    plugin.get_kv_data = AsyncMock(return_value=plugin.states)
+    plugin.scheduler = AsyncMock()
+    await plugin.initialize()
+    try:
+        assert state["today"]["silent"] == 3
+        assert "沉默 3 次" in plugin.today_digest(state)
+    finally:
+        await plugin.terminate()
+
+    # A trimmed journal cannot invalidate the accumulated daily count.
+    state["journal"] = state["journal"][-1:]
+    await plugin.initialize()
+    try:
+        assert state["today"]["silent"] == 3
+    finally:
+        await plugin.terminate()
 
 
 def test_today_ledger_resets_on_a_new_day():

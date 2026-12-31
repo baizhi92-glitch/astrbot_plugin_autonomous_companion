@@ -1,6 +1,5 @@
 """Fresh ComfyUI observations for each relevant autonomous round."""
 
-import asyncio
 import json
 import time
 from urllib.parse import urlsplit
@@ -61,7 +60,7 @@ async def probe_comfyui(base_url: str) -> dict:
                     "status": "ready",
                     "detail": "ComfyUI system_stats 本轮实际响应正常；不保证工作流、模型文件或绘图一定成功",
                 }
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+    except (TimeoutError, aiohttp.ClientError, ValueError) as exc:
         return {
             **result,
             "detail": f"本轮探测未成功：{type(exc).__name__}；不能据此断言用户没有启动服务",
@@ -79,6 +78,9 @@ async def refresh_services(owner, state, history) -> str:
     Returns:
         Model-facing fresh observations and instructions about changed conditions.
     """
+    # Only a fresh observation may make this turn eligible for MCP recovery.
+    old = state.pop("comfyui_observation", {})
+    state.pop("template_mcp_status", None)
     if not owner.config.get("check_comfyui_each_round", True):
         return "本轮服务探测已关闭，不可将历史状态当作当前事实。"
     context = json.dumps(
@@ -100,7 +102,6 @@ async def refresh_services(owner, state, history) -> str:
     observed = await probe_comfyui(
         str(owner.config.get("comfyui_url", "http://127.0.0.1:8188")).strip()
     )
-    old = state.get("comfyui_observation", {})
     observed["changed"] = old.get("status") != observed["status"] if old else False
     state["comfyui_observation"] = observed
     owner.journal(state, "service_check", json.dumps(observed, ensure_ascii=False))
